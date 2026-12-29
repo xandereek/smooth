@@ -403,7 +403,7 @@ impl App {
             }
             self.edge = edge;
         }
-        let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
+        let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _))) && self.screens[n].surface(Slot::Bar(Island::Apps)).is_some_and(|s| matches!(s.what, What::Island(_)));
         self.point_at_tray(n, hit, at);
         if hit == self.hover {
             if let (true, Some((x, _))) = (over_apps, at) {
@@ -621,7 +621,7 @@ impl App {
             if self.soft && slot != Slot::Pop {
                 self.close(false);
             }
-            self.shown.tip = Some(Panel { what: What::Tip(t), monitor: mon, from: r });
+            self.shown.tip = Some(Panel { what: What::Tip(t), monitor: mon, from: r, owner: None });
             self.dirty |= topic::VIEW;
         }
     }
@@ -1539,7 +1539,7 @@ impl App {
         let p = self.shown.menu.as_ref().or(self.shown.panel.as_ref())?;
         let n = self.screens.iter().position(|s| s.m.id == p.monitor)?;
         let slot = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().find(|s| self.screens[n].surface(*s).is_some());
-        Some((n, slot.or_else(|| crate::overlay::grows_from(&self.st, &p.what).map(Slot::Bar))?))
+        Some((n, slot.or_else(|| crate::overlay::panel_grows_from(&self.st, p).map(Slot::Bar))?))
     }
     /// Move the focus along the reading order.
     fn step(&mut self, by: isize) {
@@ -1755,9 +1755,10 @@ impl App {
                     self.st.month = false;
                 }
                 if self.panel() == Some(&What::Home) && self.st.tab != Tab::Notes {
+                    let owner = self.shown.panel.as_ref().and_then(|p| p.owner);
                     self.set_field(None);
                     self.st.tab = Tab::Notes;
-                    self.open(What::Home, Some(self.here()), None);
+                    self.open_on(What::Home, Some(self.here()), None, owner);
                 } else {
                     self.st.tab = Tab::Notes;
                     toggle(self, What::Home, false);
@@ -1791,6 +1792,10 @@ impl App {
                     self.begin_switch(back, matches!(k, Key::SwitchApp(_)));
                 } else {
                     self.choose(if back { -1 } else { 1 });
+                    if self.waiting(Tick::Switcher) {
+                        self.cancel(Tick::Switcher);
+                        self.open_switcher();
+                    }
                 }
             }
             Key::Native(k, shift) => self.native(VIRTUAL_KEY(k), shift),
@@ -1851,7 +1856,7 @@ impl App {
         self.switch_all = list;
         st.drafts.remove(&Field::Filter);
         // A quick press switches at once, without showing anything.
-        self.after(Tick::Switcher, 90);
+        self.after(Tick::Switcher, 45);
     }
     fn choose(&mut self, by: isize) {
         let n = self.st.switch.len();
@@ -2244,7 +2249,7 @@ impl App {
         let Some(s) = self.screens.iter().find(|s| s.m.id == id) else { return };
         let (ux, uy) = s.point(x - s.m.x, y - s.m.y);
         let side = if ux + 180.0 > s.ctx.w { -90.0 } else { 90.0 };
-        self.shown.picker = Some(Panel { what: What::Tip(text), monitor: id, from: rect(ux + side - 20.0, uy + 10.0, 40.0, 20.0) });
+        self.shown.picker = Some(Panel { what: What::Tip(text), monitor: id, from: rect(ux + side - 20.0, uy + 10.0, 40.0, 20.0), owner: None });
         self.dirty |= topic::VIEW;
     }
 }

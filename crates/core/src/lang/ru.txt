@@ -904,3 +904,5 @@ km/h = км/ч
 10 s = 10 с
 20 s = 20 с
 Auto = Авто
+Show accent dot = Показывать цветную точку
+The coloured dot beside the greeting = Цветная точка рядом с приветствием

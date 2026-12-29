@@ -10,7 +10,7 @@ use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
 use smooth_compose::{Backdrop, Bitmap, Gfx, Glass, GlassStyle, Layer, Shape, Thumbs};
 use smooth_core::color::Color;
-use smooth_core::config::{Backing, Corner, Edge, Island, StartAt, SwitcherAt, TrayDrop};
+use smooth_core::config::{Backing, Corner, Edge, Island, StartAt, SwitcherAt, TrayDrop, Zone};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use smooth_platform::taskbar::Strip;
@@ -40,6 +40,8 @@ pub struct Panel {
     pub monitor: isize,
     /// What it belongs to: an island, a button, the point of a click.
     pub from: Rect,
+    /// Override which island expands into this panel.
+    pub owner: Option<Island>,
 }
 
 /// A window taken from the bar by its picture, on its way to another place.
@@ -57,7 +59,17 @@ pub struct Cargo {
 
 /// Which island a panel grows out of, if it does.
 pub fn grows_from(st: &State, w: &What) -> Option<Island> {
+    if *w == What::Start && !floats(st, w) && st.cfg.bar.zone(Island::Apps) == Some(Zone::Middle) && st.cfg.bar.zone(Island::Pill) != Some(Zone::Middle) {
+        return Some(Island::Apps);
+    }
     panel_owner(w).filter(|_| !floats(st, w))
+}
+/// Which island a concrete open panel grows out of, respecting any per-click owner override.
+pub fn panel_grows_from(st: &State, p: &Panel) -> Option<Island> {
+    if floats(st, &p.what) {
+        return None;
+    }
+    p.owner.or_else(|| grows_from(st, &p.what))
 }
 /// Whether a panel that could grow out of an island opens beside the bar instead. Start can do so on its own.
 pub fn floats(st: &State, w: &What) -> bool {
@@ -529,10 +541,10 @@ impl Overlay {
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
-        let card = self.card(st).map(|c| Panel { what: What::Note, monitor: self.m.id, from: layout::corner(st, self.ctx, c, views::size(st, &sh, self.ctx, &What::Note)) });
+        let card = self.card(st).map(|c| Panel { what: What::Note, monitor: self.m.id, from: layout::corner(st, self.ctx, c, views::size(st, &sh, self.ctx, &What::Note)), owner: None });
         // On a screen where its island is left out, a panel floats.
-        let owner = |w: &What| grows_from(st, w).filter(|o| st.islands_on(self.m.id).any(|i| i == *o));
-        let grown = panel.as_ref().and_then(|p| Some((owner(&p.what)?, views::size(st, &sh, self.ctx, &p.what))));
+        let owner = |p: &Panel| panel_grows_from(st, p).filter(|o| st.islands_on(self.m.id).any(|i| i == *o));
+        let grown = panel.as_ref().and_then(|p| Some((owner(p)?, views::size(st, &sh, self.ctx, &p.what))));
         let mut places = layout::islands(st, &sh, &mut self.ctx, grown);
         // Adding a pin changes the width of the whole bar. Keep the switches under the pointer.
         if let Some(what @ What::Quick(Quick::Tray | Quick::Main)) = panel.as_ref().map(|p| &p.what) {
@@ -587,10 +599,12 @@ impl Overlay {
                     let (_, mut s) = old.remove(k);
                     let held = held.is_some_and(|h| h.0 == *i);
                     let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
-                    shut |= !matches!(s.what, What::Island(_)) && matches!(what, What::Island(_));
+                    let closes = !matches!(s.what, What::Island(_)) && matches!(what, What::Island(_));
+                    shut |= closes;
                     // Growing swings a little, going back does not.
                     let spring = match panel {
                         _ if held || unseen => None,
+                        _ if closes => motion.retreat(),
                         None if r.w <= s.rect.w && r.h <= s.rect.h => motion.retreat(),
                         _ => motion.panel(),
                     };
@@ -606,6 +620,9 @@ impl Overlay {
                             }
                         }
                         if *i == Island::Apps {
+                            if what == What::Start {
+                                self.magnify(None, motion);
+                            }
                             s.page.turn(&cx, panel.as_ref().is_some_and(|p| p.what == What::Start))?;
                         }
                         painted
@@ -693,7 +710,7 @@ impl Overlay {
         if let Some(p) = panel.as_ref().filter(|p| p.what == What::Start) {
             if let Some(f) = st.start_folder() {
                 let from = grown.and_then(|(i, _)| self.island(i)).unwrap_or_else(|| rect_of(p));
-                sheet = Some(Panel { what: What::StartFolder(f.id), monitor: p.monitor, from });
+                sheet = Some(Panel { what: What::StartFolder(f.id), monitor: p.monitor, from, owner: None });
             }
             // On close, the state no longer carries the id but the retiring sheet still does.
             let change = sheet.as_ref().map(|p| &p.what).xor(self.sheet.as_ref().map(|s| &s.what));
@@ -715,7 +732,7 @@ impl Overlay {
             match (slot.as_mut(), want) {
                 (Some(s), Some(p)) => {
                     let r = rect_of(&p);
-                    let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
+                    let jump = p.what == What::Switcher || matches!(p.what, What::Menu(_)) && s.what != p.what;
                     // From one app to the next the pointer is waiting for the pictures.
                     let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)));
                     note(s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| quick).or(motion.panel()) }));
@@ -767,8 +784,8 @@ impl Overlay {
                         What::Switcher => (r.cx(), if bottom { r.bottom() } else { r.y }),
                         _ => (p.from.cx(), if bottom { r.bottom() } else { r.y }),
                     };
-                    // Alt+Tab has waited already, and somebody is waiting for it.
-                    let time = if p.what == What::Switcher { motion.popover().mul_f32(0.4) } else { motion.popover() };
+                    // Alt+Tab should feel instant.
+                    let time = if p.what == What::Switcher { Duration::ZERO } else { motion.popover() };
                     note(s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), time));
                     *slot = Some(s);
                 }
@@ -776,6 +793,7 @@ impl Overlay {
                     let s = slot.take().unwrap();
                     note(match s.what {
                         What::StartFolder(_) => s.fold(motion, folder_icon),
+                        What::Switcher => s.glass.pop_out(Duration::ZERO),
                         _ => s.glass.pop_out(motion.popover().mul_f32(0.8)),
                     });
                     self.leaving.push((s, None));
@@ -918,6 +936,14 @@ impl Overlay {
     /// cannot travel with it: they go when it sets out, and come when it is there.
     fn pictures(&mut self, motion: Motion) {
         let list = self.wanted_pictures();
+        if self.sheet.as_ref().is_some_and(|s| s.what == What::Switcher) || self.pop.as_ref().is_some_and(|s| s.what == What::Switcher) {
+            self.thumbs_at = None;
+            self.thumbs_for.clear();
+            if !self.thumbs.shows(&list) {
+                self.thumbs.show(&list, 9.0 * self.scale);
+            }
+            return;
+        }
         let now = Instant::now();
         let there = self.pop.as_ref().map_or(Duration::ZERO, |s| s.glass.left(now));
         let delay = if self.sheet.is_some() { motion.content_out() / 2 } else { motion.popover().max(there) };

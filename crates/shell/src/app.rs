@@ -153,7 +153,6 @@ const LOOK: u64 = 6 * 60 * 60_000;
 const CONFIG: &str = "config.toml";
 const TODOS: &str = "todos.json";
 const OWN: &str = "events.json";
-const STASH: &str = "stash.json";
 const SCREEN: &str = "screen.json";
 const HABITS: &str = "habits.json";
 
@@ -163,7 +162,6 @@ pub struct Unsaved {
     pub config: bool,
     pub todos: bool,
     pub own: bool,
-    pub stash: bool,
     pub screen: bool,
     pub habits: bool,
 }
@@ -381,6 +379,18 @@ pub fn file(name: &str) -> PathBuf {
     util::data_dir().join(name)
 }
 
+/// Remove persisted clipboard history from disk so clipboard entries stay memory-only.
+fn wipe_stash_in(dir: &Path) {
+    for name in ["stash.json", "stash.tmp", "stash.bad"] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    let _ = std::fs::remove_dir_all(dir.join("stash"));
+}
+
+fn wipe_stash() {
+    wipe_stash_in(&util::data_dir());
+}
+
 fn written(path: &Path) -> Option<SystemTime> {
     path.metadata().ok()?.modified().ok()
 }
@@ -401,6 +411,7 @@ fn shared(apps: &[os::apps::App]) -> Vec<&str> {
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
+        wipe_stash();
         let config_at = written(&file(CONFIG));
         let cfg = Config::load(&file(CONFIG));
         let look = util::system_look();
@@ -413,7 +424,6 @@ impl App {
         st.user = util::user_name();
         st.todos = store::load(&file(TODOS));
         st.own = store::load(&file(OWN));
-        st.stash = store::load(&file(STASH));
         st.stash.most = Some(st.cfg.feeds.remember);
         st.screen = store::load(&file(SCREEN));
         st.habits = store::load(&file(HABITS));
@@ -531,10 +541,6 @@ impl App {
             quit: false,
         };
         a.tidy();
-        if a.st.stash.forget_codes() {
-            a.unsaved.stash = true;
-            a.after(Tick::Save, 1000);
-        }
         crate::clips::sweep(&a.st.stash);
         a.look();
         a.windows();
@@ -1243,6 +1249,7 @@ impl App {
             Ev::Ending => {
                 self.screen_time();
                 self.save_now();
+                wipe_stash();
             }
             Ev::Call(Call::Quit) => self.quit(),
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
@@ -2531,6 +2538,10 @@ impl App {
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
+        self.open_on(what, monitor, from, None);
+    }
+    /// Open a panel, optionally overriding which island expands into it.
+    pub fn open_on(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, owner: Option<Island>) {
         if matches!(self.grab, crate::input::Grab::Start { .. }) {
             win::capture(None);
             self.let_go();
@@ -2546,13 +2557,13 @@ impl App {
             Some(p) => p.monitor,
             None => self.here(),
         });
-        let island = match &what {
+        let island = owner.unwrap_or_else(|| match &what {
             What::Widget(i) => *i,
             What::Weather | What::Calendar | What::Quick(_) => Island::Status,
             What::Start if floats(&self.st, &what) => Island::Apps,
             What::Windows(_) => Island::Apps,
             _ => Island::Pill,
-        };
+        });
         let from = from.or_else(|| {
             let s = self.screen(monitor)?;
             if !floats(&self.st, &what) {
@@ -2564,9 +2575,9 @@ impl App {
             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
         });
-        let fresh = self.panel() != Some(&what);
+        let fresh = self.panel() != Some(&what) || self.shown.panel.as_ref().and_then(|p| p.owner) != owner;
         let was = std::mem::take(&mut self.soft);
-        self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
+        self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)), owner });
         self.cover();
         // Before the keyboard: a hidden window cannot have it.
         self.leave_to_game();
@@ -2606,7 +2617,7 @@ impl App {
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
-        self.shown.panel = Some(Panel { what, monitor, from });
+        self.shown.panel = Some(Panel { what, monitor, from, owner: None });
         self.shown.tip = None;
         self.soft = true;
         self.dirty |= topic::VIEW;
@@ -2800,7 +2811,7 @@ impl App {
             What::Menu(Menu::Adapter) => self.st.adapters = stats::adapters(),
             _ => {}
         }
-        self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0) });
+        self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0), owner: None });
         self.dirty |= topic::VIEW;
         if !self.run.hands_off {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
@@ -3426,9 +3437,6 @@ impl App {
         if u.own {
             ok &= to.save(file(OWN), &st.own).is_ok();
         }
-        if u.stash {
-            ok &= to.save(file(STASH), &st.stash).is_ok();
-        }
         if u.screen {
             ok &= to.save(file(SCREEN), &st.screen).is_ok();
         }
@@ -3448,7 +3456,6 @@ impl App {
             Some(CONFIG) => u.config = true,
             Some(TODOS) => u.todos = true,
             Some(OWN) => u.own = true,
-            Some(STASH) => u.stash = true,
             Some(SCREEN) => u.screen = true,
             Some(HABITS) => u.habits = true,
             _ => return,
@@ -3471,6 +3478,7 @@ impl App {
         win::destroy(self.host);
         self.screen_time();
         self.save_now();
+        wipe_stash();
         audio::stop_listening();
         keys::stop();
         tray::stop();
@@ -3625,5 +3633,26 @@ mod tests {
         assert!(!power_source_changed(base, Some(bat(80, true, false, false, Some(240)))));
         assert!(!power_source_changed(base, Some(bat(81, true, false, false, None))));
         assert!(!power_source_changed(None, None));
+    }
+
+    #[test]
+    fn wipe_stash_removes_only_stash_files() {
+        let dir = std::env::temp_dir().join(format!("smooth-wipe-stash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("stash").join("1")).unwrap();
+        std::fs::write(dir.join("stash.json"), "{}").unwrap();
+        std::fs::write(dir.join("stash.tmp"), "{}").unwrap();
+        std::fs::write(dir.join("stash.bad"), "{}").unwrap();
+        std::fs::write(dir.join("stash").join("1").join("shot.png"), [1, 2, 3]).unwrap();
+        std::fs::write(dir.join("config.toml"), "keep = true").unwrap();
+
+        wipe_stash_in(&dir);
+
+        assert!(!dir.join("stash.json").exists());
+        assert!(!dir.join("stash.tmp").exists());
+        assert!(!dir.join("stash.bad").exists());
+        assert!(!dir.join("stash").exists());
+        assert!(dir.join("config.toml").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

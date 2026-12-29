@@ -902,3 +902,5 @@ km/h = km/h
 10 s = 10 s
 20 s = 20 s
 Auto = Auto
+Show accent dot = Pokaż kropkę akcentu
+The coloured dot beside the greeting = Kolorowa kropka obok powitania

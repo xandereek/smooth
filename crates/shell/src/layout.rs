@@ -65,18 +65,24 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let [left, middle, right] = Bar::ZONES.map(|z| items.iter().filter(|i| bar.zone(i.kind) == Some(z)).copied().collect::<Vec<_>>());
     let mut placed = rows([&left, &middle, &right], ctx.w, GAP, margin);
     if let Some((i, s)) = grown {
-        // A panel stays over its island. At an end of the bar it opens towards the middle, and next to the pill away from that.
-        let hold = match bar.zone(i) {
-            Some(Zone::Left) => 0.0,
-            Some(Zone::Right) => 1.0,
-            _ if bar.zone(Island::Pill) != Some(Zone::Middle) => 0.5,
-            _ => match at(i).cmp(&at(Island::Pill)) {
-                Ordering::Less => 1.0,
-                Ordering::Equal => 0.5,
-                Ordering::Greater => 0.0,
-            },
-        };
-        placed = grow(&placed, i, s.0, hold, ctx.w, GAP, margin);
+        if i == Island::Apps && bar.zone(i) == Some(Zone::Middle) && bar.zone(Island::Pill) != Some(Zone::Middle) {
+            let last = (ctx.w - margin - s.0).max(margin);
+            let x = ((ctx.w - s.0) / 2.0).round().clamp(margin, last);
+            placed = make_room(&placed, Placed { kind: i, x, w: s.0 }, ctx.w, GAP, margin);
+        } else {
+            // A panel stays over its island. At an end of the bar it opens towards the middle, and next to the pill away from that.
+            let hold = match bar.zone(i) {
+                Some(Zone::Left) => 0.0,
+                Some(Zone::Right) => 1.0,
+                _ if bar.zone(Island::Pill) != Some(Zone::Middle) => 0.5,
+                _ => match at(i).cmp(&at(Island::Pill)) {
+                    Ordering::Less => 1.0,
+                    Ordering::Equal => 0.5,
+                    Ordering::Greater => 0.0,
+                },
+            };
+            placed = grow(&placed, i, s.0, hold, ctx.w, GAP, margin);
+        }
     }
     let bottom = st.cfg.bar.edge == Edge::Bottom;
     let line = if bottom { ctx.h - margin - bar::PILL_H / 2.0 } else { margin + bar::PILL_H / 2.0 };

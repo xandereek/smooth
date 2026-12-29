@@ -1,7 +1,7 @@
 //! Doing what was asked for.
 use crate::app::{App, Tick};
 use crate::jobs;
-use crate::overlay::{floats, grows_from, Slot};
+use crate::overlay::{floats, grows_from, panel_grows_from, Slot};
 use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
@@ -107,7 +107,7 @@ impl App {
                 let mut x = at.x;
                 // A menu of the bar has nothing to do with the panel that is open next to it.
                 if let Slot::Bar(i) = at.slot {
-                    if self.panel().is_some_and(|p| grows_from(&self.st, p) != Some(i)) {
+                    if self.shown.panel.as_ref().is_some_and(|p| panel_grows_from(&self.st, p) != Some(i)) {
                         let was = self.screen(at.monitor).and_then(|s| s.island(i));
                         // The keyboard goes back to the same window, only later.
                         let before = self.before;
@@ -131,11 +131,16 @@ impl App {
                 taskbar::open_start();
             }
             Act::Toggle(w) => {
-                if self.is_open(&w, at.monitor) && !self.soft {
+                let owner = match (&w, at.slot) {
+                    (What::Home, Slot::Bar(Island::Status)) => Some(Island::Status),
+                    _ => None,
+                };
+                let same_owner = self.shown.panel.as_ref().is_some_and(|p| p.owner.or_else(|| grows_from(&self.st, &p.what)) == owner.or_else(|| grows_from(&self.st, &w)));
+                if self.is_open(&w, at.monitor) && same_owner && !self.soft {
                     self.close(true)
                 } else {
                     let from = (floats(&self.st, &w) || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
-                    self.open(w, Some(at.monitor), from)
+                    self.open_on(w, Some(at.monitor), from, owner)
                 }
             }
             Act::Close => self.close(true),

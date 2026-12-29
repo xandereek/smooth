@@ -906,3 +906,5 @@ km/h = km/h
 10 s = 10 秒
 20 s = 20 秒
 Auto = 自動
+Show accent dot = 顯示強調圓點
+The coloured dot beside the greeting = 問候語旁邊的彩色圓點

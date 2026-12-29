@@ -175,8 +175,8 @@ impl Palette {
         let strength = strength.clamp(0.3, 0.95);
         let on_accent = if accent.contrast(rgb(0x101014)) >= accent.contrast(Color::WHITE) { rgb(0x101014) } else { Color::WHITE };
         if dark {
-            let base = Color::from_hsl(h, 0.16, 0.075);
-            let deep = Color::from_hsl(h, 0.20, 0.055);
+            let base = Color::from_hsl(h, 0.09, 0.075);
+            let deep = Color::from_hsl(h, 0.11, 0.055);
             Self {
                 dark,
                 text: rgb(0xf6f6f8),
@@ -192,7 +192,7 @@ impl Palette {
                 on_accent,
                 tint: (base.alpha(strength), deep.alpha((strength + 0.08).min(0.97))),
                 solid: Color::from_hsl(h, 0.10, 0.09),
-                rim: (Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.048)),
+                rim: (Color::WHITE.alpha(0.095), Color::WHITE.alpha(0.032)),
                 edge: None,
                 good: rgb(0x4ade80),
                 warn: rgb(0xfbbf24),
@@ -221,7 +221,7 @@ impl Palette {
                 on_accent: Color::WHITE,
                 tint: (base.alpha(strength), base.mix(Color::from_hsl(h, 0.35, 0.9), 0.6).alpha((strength + 0.06).min(0.97))),
                 solid: Color::from_hsl(h, 0.16, 0.95),
-                rim: (Color::WHITE.alpha(0.7), Color::WHITE.alpha(0.21)),
+                rim: (Color::WHITE.alpha(0.52), Color::WHITE.alpha(0.18)),
                 edge: None,
                 good: rgb(0x16a34a),
                 warn: rgb(0xb45309),

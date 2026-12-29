@@ -159,8 +159,6 @@ impl App {
         if self.panel() == Some(&What::Clips) {
             self.list_clips();
         }
-        self.unsaved.stash = true;
-        self.after(Tick::Save, 500);
         self.dirty |= topic::LISTS;
     }
     /// Let go of what is more or older than the settings allow. Not at once when the setting changes:

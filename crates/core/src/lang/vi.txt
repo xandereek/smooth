@@ -908,3 +908,5 @@ km/h = km/h
 10 s = 10 giây
 20 s = 20 giây
 Auto = Tự động
+Show accent dot = Hiện chấm nhấn
+The coloured dot beside the greeting = Chấm màu bên cạnh lời chào

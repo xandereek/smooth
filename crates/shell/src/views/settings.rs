@@ -413,6 +413,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "home.todo",
             "home.notifications",
             "home.calendar",
+            "home.pill_dot",
             "home.focus_minutes",
             "home.break_minutes",
             "home.timers",
@@ -940,6 +941,8 @@ fn home(l: &mut List) {
     l.pick(tr("Break after focus"), tr("Starts by itself"), picks!(cfg.home.break_minutes, home.break_minutes; tr("Off") => 0, "5" => 5, "10" => 10, "15" => 15));
     l.section(tr("Calendar"));
     l.pick(tr("Remind before events"), tr("Minutes"), picks!(cfg.home.remind_minutes, home.remind_minutes; tr("Off") => 0, "5" => 5, "10" => 10, "15" => 15, "30" => 30, "60" => 60));
+    l.section(tr("Pill"));
+    l.toggle(tr("Show accent dot"), tr("The coloured dot beside the greeting"), cfg.home.pill_dot, |c| c.home.pill_dot ^= true);
 }
 
 fn quick(l: &mut List) {

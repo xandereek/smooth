@@ -410,7 +410,7 @@ pub struct General {
 }
 
 /// Alt+Tab, unless it is left to Windows.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Switcher {
     pub place: SwitcherAt,
@@ -420,6 +420,11 @@ pub struct Switcher {
     pub this_screen: bool,
     /// Alt and the key above Tab goes through the windows of the app in front.
     pub same_app: bool,
+}
+impl Default for Switcher {
+    fn default() -> Self {
+        Self { place: SwitcherAt::Middle, by_click: true, this_screen: false, same_app: false }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -892,6 +897,7 @@ pub struct Home {
     pub todo: bool,
     pub notifications: bool,
     pub calendar: bool,
+    pub pill_dot: bool,
     pub focus_minutes: i64,
     /// The break that starts by itself afterwards; 0 for none.
     pub break_minutes: i64,
@@ -1038,8 +1044,8 @@ impl Default for Look {
             theme: Theme::Auto,
             glass: Glass::Live,
             tint: 0.62,
-            shadows: 100.0,
-            corners: 100.0,
+            shadows: 75.0,
+            corners: 65.0,
             border: Border::Normal,
             accent: String::new(),
             font: String::new(),
@@ -1146,6 +1152,7 @@ impl Default for Home {
             todo: true,
             notifications: true,
             calendar: true,
+            pill_dot: true,
             focus_minutes: 25,
             break_minutes: 0,
             timers: [5, 15],
@@ -1300,8 +1307,8 @@ impl Config {
             pins.repair();
         }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
-        for part in [&mut self.look.shadows, &mut self.look.corners] {
-            *part = if part.is_finite() { part.clamp(0.0, 100.0).round() } else { 100.0 };
+        for (part, fallback) in [(&mut self.look.shadows, Look::default().shadows), (&mut self.look.corners, Look::default().corners)] {
+            *part = if part.is_finite() { part.clamp(0.0, 100.0).round() } else { fallback };
         }
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
@@ -1743,10 +1750,18 @@ mod tests {
     fn values_are_clamped() {
         let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
-        for (key, part) in [("shadows", (|l| l.shadows) as fn(&Look) -> f32), ("corners", |l| l.corners)] {
+        for (key, part, fallback) in [("shadows", (|l| l.shadows) as fn(&Look) -> f32, Look::default().shadows), ("corners", |l| l.corners, Look::default().corners)] {
             let of = |v: &str| part(&Config::parse(&format!("[look]\n{key} = {v}")).look);
-            assert_eq!(["0", "35.4", "-3", "1000.0", "nan", "\"dark\""].map(of), [0.0, 35.0, 0.0, 100.0, 100.0, 100.0]);
+            assert_eq!(["0", "35.4", "-3", "1000.0", "nan", "\"dark\""].map(of), [0.0, 35.0, 0.0, 100.0, fallback, fallback]);
         }
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+    #[test]
+    fn pill_dot_defaults_on_and_can_be_disabled() {
+        assert!(Config::default().home.pill_dot);
+        assert!(Config::default().switcher.by_click);
+        let c = Config::parse("[home]\npill_dot = false\n[switcher]\nby_click = false\n");
+        assert!(!c.home.pill_dot && !c.switcher.by_click);
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
 }

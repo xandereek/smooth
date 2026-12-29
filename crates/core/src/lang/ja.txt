@@ -906,3 +906,5 @@ km/h = km/h
 10 s = 10 秒
 20 s = 20 秒
 Auto = 自動
+Show accent dot = アクセントドットを表示
+The coloured dot beside the greeting = あいさつの横にある色の付いた点
