@@ -1000,7 +1000,7 @@ impl Page {
         let glow = p.and_then(|p| self.spot(p).and_then(|s| Some((p, s.r, s.glow?))));
         let (time, spring) = (cx.motion.content_in().mul_f32(0.6), cx.motion.feedback());
         // Within a list the highlight slides, across the page it does not.
-        let near = |f: &Frame, r: Rect| spring.filter(|_| f.seen().is_some_and(|a| hover_neighbors(a, r)));
+        let near = |f: &Frame, r: Rect| spring.filter(|_| f.at().is_some_and(|a| hover_neighbors(a, r)));
         match glow {
             Some((Place::Chrome(_), r, q)) => {
                 if self.hover.is_none() {
@@ -1021,16 +1021,14 @@ impl Page {
             None => {}
         }
         let on = glow.map(|g| g.0);
-        // Over nothing it may only be on its way to the next one.
-        let wait = if on.is_some() { Duration::ZERO } else { time.mul_f32(0.5) };
         if let Some(f) = self.hover.as_ref().filter(|_| !matches!(on, Some(Place::Chrome(_)))) {
-            f.hide_after(time, wait)?;
+            f.hide(time)?;
         }
         if let Some(b) = self.body.as_ref().filter(|_| !matches!(on, Some(Place::Body(_)))) {
-            b.hover.hide_after(time, wait)?;
+            b.hover.hide(time)?;
         }
         if let Some(b) = self.day.as_ref().filter(|_| !matches!(on, Some(Place::Day(_)))) {
-            b.hover.hide_after(time, wait)?;
+            b.hover.hide(time)?;
         }
         Ok(())
     }

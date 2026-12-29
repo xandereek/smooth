@@ -3,6 +3,22 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.6.2
+
+### New
+
+- Custom fork release from `xandereek/smooth` with built-in self-updates pointed to this repository.
+- Memory-only clipboard history: copied items stay in memory and are wiped from disk on startup and exit.
+- **Show accent dot** toggle under Settings → Home panel → Pill (off by default).
+- Instant, click-only-by-default Alt+Tab with immediate live thumbnails and zero animation lag.
+
+### Better
+
+- Split bar layout (Pill left, Apps centred, Status right) is now the default, with Start morphing dead-center out of Apps and Home opening on the right when triggered from the clock.
+- Uniform 42 px bar and pill height, concentric hover radii scaling with corner roundness, and calmer dark glass tint and rim.
+- Crisp hover highlights without trailing glide delay across gaps.
+- Cleaner default settings: auto-hide when covered, 130% icon magnification, middle-click closes apps, song progress line and standalone player on click, 4 s notification duration, and 65% corners / 75% shadows.
+
 ## 0.7.0
 
 Not released yet. This is what is in so far; more is on its way.

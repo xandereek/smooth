@@ -736,7 +736,7 @@ impl Bar {
         let (pins, hidden, start) = (&self.pins, &self.hidden_apps, &self.start_pins);
         self.profiles.retain(|id, _| pins.iter().flatten().chain(hidden).any(|p| p == id) || start.as_ref().is_some_and(|s| s.contains(id)));
         self.distance = if self.distance.is_finite() { self.distance.clamp(0.0, Bar::DISTANCE_MAX).round() } else { 8.0 };
-        self.growth = if self.growth.is_finite() { self.growth.clamp(Bar::GROWTH_MIN, Bar::GROWTH_MAX) } else { 1.4 };
+        self.growth = if self.growth.is_finite() { self.growth.clamp(Bar::GROWTH_MIN, Bar::GROWTH_MAX) } else { 1.3 };
         self.recent = self.recent.min(Bar::RECENT_MAX);
         self.icon_size = if self.icon_size.is_finite() { self.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
     }
@@ -972,7 +972,7 @@ pub struct Alerts {
     pub muted: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Games {
     pub step_aside: bool,
@@ -1063,15 +1063,15 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
-            left: vec![],
-            right: vec![],
+            order: vec![Apps],
+            left: vec![Pill],
+            right: vec![Status],
             locked: false,
             all_screens: true,
             screens: BTreeMap::new(),
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
-            hide: Hide::Never,
+            hide: Hide::Covered,
             edge_glow: true,
             line: false,
             reserve_space: true,
@@ -1079,11 +1079,11 @@ impl Default for Bar {
             backing: Backing::Off,
             icon_size: 26.0,
             magnify: true,
-            growth: 1.4,
+            growth: 1.3,
             hop: true,
             round_icons: false,
             recycle_bin: false,
-            middle_click_closes: false,
+            middle_click_closes: true,
             several: Several::Next,
             wheel: Wheel::Nothing,
             marks: Marks::Dots,
@@ -1132,14 +1132,14 @@ impl Default for Status {
             hidden: vec![],
             battery_percent: Percentage::Always,
             devices: false,
-            keyboard: Shows::Auto,
+            keyboard: Shows::Never,
             keyboard_pill: true,
         }
     }
 }
 impl Default for PillCfg {
     fn default() -> Self {
-        Self { at_rest: AtRest::Greeting, words: String::new(), brightness: true, changes: false, music: true, quiet: vec![], keys: true, progress: false, player: false, lyrics: false }
+        Self { at_rest: AtRest::Greeting, words: String::new(), brightness: true, changes: false, music: true, quiet: vec![], keys: true, progress: true, player: true, lyrics: false }
     }
 }
 impl Default for Home {
@@ -1149,10 +1149,10 @@ impl Default for Home {
             new_songs: false,
             timer: true,
             stash: true,
-            todo: true,
+            todo: false,
             notifications: true,
             calendar: true,
-            pill_dot: true,
+            pill_dot: false,
             focus_minutes: 25,
             break_minutes: 0,
             timers: [5, 15],
@@ -1198,17 +1198,12 @@ impl Default for Alerts {
             screen: TellOn::All,
             codes: true,
             over_full: false,
-            seconds: 6,
+            seconds: 4,
             agents: Agents::Off,
             shots: true,
             downloads: false,
             muted: vec![],
         }
-    }
-}
-impl Default for Games {
-    fn default() -> Self {
-        Self { step_aside: true, exes: vec![] }
     }
 }
 impl Default for Feeds {
@@ -1278,9 +1273,20 @@ impl Config {
             ai: section(&t, "ai"),
             tools: section(&t, "tools"),
         };
-        // Up to 0.6 there was one row, and at its end the button for the desktop went to the corner by itself.
-        if t.get("bar").is_some_and(|b| b.get("right").is_none()) && c.bar.order.last() == Some(&Island::ShowDesktop) {
-            c.bar.put(Island::ShowDesktop, Some(Zone::Right));
+        if let Some(b) = t.get("bar") {
+            let valid_order = b.get("order").and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|x| x.clone().try_into::<Island>().is_ok()));
+            if valid_order && c.bar.order != Bar::default().order {
+                if b.get("left").is_none() {
+                    c.bar.left.clear();
+                }
+                if b.get("right").is_none() {
+                    c.bar.right.clear();
+                }
+            }
+            // Up to 0.6 there was one row, and at its end the button for the desktop went to the corner by itself.
+            if b.get("right").is_none() && c.bar.order.last() == Some(&Island::ShowDesktop) {
+                c.bar.put(Island::ShowDesktop, Some(Zone::Right));
+            }
         }
         c.repair();
         c
@@ -1387,7 +1393,7 @@ mod tests {
         let new = c.reset(&["bar.hide", "look.tint"]);
         assert_eq!(new, Config { look: Look { tint: Look::default().tint, ..c.look.clone() }, bar: Bar { hide: Bar::default().hide, ..c.bar.clone() }, ..c.clone() });
         assert_eq!(c.reset(&["bar.pins", "bar.none", "none.at_all"]).bar.pins, None);
-        assert_eq!((c.bar.zone(Island::Tray), c.reset(&["bar.order"]).bar.zone(Island::Tray)), (None, Some(Zone::Middle)));
+        assert_eq!((c.bar.zone(Island::Tray), c.reset(&["bar.order"]).bar.zone(Island::Tray)), (None, Some(Zone::Right)));
     }
     #[test]
     fn timers_of_ones_own_stay_sensible() {
@@ -1472,10 +1478,10 @@ mod tests {
     #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
         let mut c = Config::parse("[bar]\nmagnify = false");
-        assert!(!c.bar.middle_click_closes);
-        c.bar.middle_click_closes = true;
+        assert!(c.bar.middle_click_closes);
+        c.bar.middle_click_closes = false;
         let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
-        assert!(saved.bar.middle_click_closes);
+        assert!(!saved.bar.middle_click_closes);
         assert!(!saved.bar.magnify);
     }
 
@@ -1604,8 +1610,12 @@ mod tests {
     fn a_ready_made_layout_moves_what_is_there() {
         use Island::*;
         let mut b = Bar::default();
-        assert_eq!(b.layout(), Some(Layout::Middle));
-        b.put(Github, Some(Zone::Middle));
+        assert_eq!(b.layout(), None);
+        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[Pill][..], &[Apps][..], &[Status][..]));
+        for i in [Disk, Memory, Cpu, Ai, Github] {
+            b.put(i, Some(Zone::Middle));
+        }
+        b.put(ShowDesktop, Some(Zone::Right));
         b.toggle_tray_pin("app:chat:1");
         b.arrange(Layout::Windows);
         assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[Apps][..], &[Pill][..], &[Disk, Memory, Cpu, Ai, Github, Tray, Status, ShowDesktop][..]));
@@ -1618,7 +1628,7 @@ mod tests {
         b.put(Status, Some(Zone::Right));
         assert_eq!(b.layout(), None);
         b.reset_layout();
-        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[][..], &[Disk, Memory, Cpu, Tray, Status, Pill, Apps, Ai][..], &[][..]));
+        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[Pill][..], &[Apps][..], &[Tray, Status][..]));
     }
     #[test]
     fn a_bar_on_some_screens() {
@@ -1685,11 +1695,12 @@ mod tests {
     fn the_language_of_the_keyboard_is_named_when_there_is_a_choice() {
         let status = |s: &str| Config::parse(s).status;
         let (pl, en, zh) = (0x0415_0415, 0x0409_0409, 0x0804_0804);
-        let auto = status("");
+        let auto = status("[status]\nkeyboard = \"auto\"");
         assert_eq!([auto.names_keyboard(&[pl]), auto.names_keyboard(&[pl, en]), auto.names_keyboard(&[zh])], [false, true, true]);
         assert!(status("[status]\nkeyboard = \"always\"").names_keyboard(&[pl]));
         let never = status("[status]\nkeyboard = \"never\"\nkeyboard_pill = 7");
         assert!(!never.names_keyboard(&[pl, en]) && never.keyboard_pill);
+        assert!(!status("").names_keyboard(&[pl, en]));
     }
     #[test]
     fn languages_round_trip() {
@@ -1758,10 +1769,10 @@ mod tests {
     }
     #[test]
     fn pill_dot_defaults_on_and_can_be_disabled() {
-        assert!(Config::default().home.pill_dot);
+        assert!(!Config::default().home.pill_dot);
         assert!(Config::default().switcher.by_click);
-        let c = Config::parse("[home]\npill_dot = false\n[switcher]\nby_click = false\n");
-        assert!(!c.home.pill_dot && !c.switcher.by_click);
+        let c = Config::parse("[home]\npill_dot = true\n[switcher]\nby_click = false\n");
+        assert!(c.home.pill_dot && !c.switcher.by_click);
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
 }

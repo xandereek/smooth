@@ -350,6 +350,7 @@ mod tests {
     fn the_button_for_the_desktop_goes_to_the_corner() {
         let sh = shared();
         let (mut ctx, mut st) = screen(1536.4, 864.0);
+        st.cfg.bar.arrange(smooth_core::config::Layout::Middle);
         let before = islands(&st, &sh, &mut ctx, None);
         st.cfg.bar.put(Island::ShowDesktop, Some(Zone::Right));
         let mut after = islands(&st, &sh, &mut ctx, None);
@@ -435,6 +436,7 @@ mod tests {
     fn a_full_bar_gives_up_widgets_before_apps() {
         let sh = shared();
         let mut st = screen(0.0, 0.0).1;
+        (st.cfg.bar.left, st.cfg.bar.right) = (vec![], vec![]);
         st.cfg.bar.order = Island::ALL.to_vec();
         for w in [1920.0, 1366.0, 1080.0, 800.0] {
             let mut ctx = screen(w, 900.0).0;
@@ -451,6 +453,7 @@ mod tests {
         let sh = shared();
         for i in [Island::Cpu, Island::Ai, Island::Wallpaper] {
             let (mut ctx, mut st) = screen(1920.0, 1080.0);
+            (st.cfg.bar.left, st.cfg.bar.right) = (vec![], vec![]);
             st.cfg.bar.order = vec![Island::Apps, Island::Pill, i, Island::Status];
             let row = islands(&st, &sh, &mut ctx, None);
             // Just too narrow for the button at rest.
@@ -502,7 +505,9 @@ mod tests {
     #[test]
     fn panels_follow_their_island() {
         let sh = shared();
-        let (mut ctx, st) = screen(1920.0, 1080.0);
+        let (mut ctx, mut st) = screen(1920.0, 1080.0);
+        (st.cfg.bar.left, st.cfg.bar.right) = (vec![], vec![]);
+        st.cfg.bar.order = vec![Island::Cpu, Island::Status, Island::Pill, Island::Apps];
         let open = islands(&st, &sh, &mut ctx, Some((Island::Pill, (640.0, 615.0))));
         let rest = islands(&st, &sh, &mut ctx, None);
         let at = |places: &[(Island, Rect)], i| places.iter().find(|p| p.0 == i).unwrap().1;
@@ -530,6 +535,7 @@ mod tests {
     fn a_full_load_moves_nothing() {
         let sh = shared();
         let (mut ctx, mut st) = screen(1920.0, 1080.0);
+        (st.cfg.bar.left, st.cfg.bar.right) = (vec![], vec![]);
         st.cfg.bar.order = vec![Island::Memory, Island::Cpu, Island::Disk, Island::Status, Island::Pill];
         st.cfg.bar.disk = DiskShows::Activity;
         let mut row = |percent: u8| {
@@ -547,6 +553,7 @@ mod tests {
         let sh = shared();
         for order in [vec![Island::Status, Island::Pill, Island::Apps], vec![Island::Apps, Island::Pill, Island::Status]] {
             let (mut ctx, mut st) = screen(2560.0, 1440.0);
+            (st.cfg.bar.left, st.cfg.bar.right) = (vec![], vec![]);
             st.cfg.bar.order = order;
             let open = islands(&st, &sh, &mut ctx, Some((Island::Pill, (640.0, 615.0))));
             let rest = islands(&st, &sh, &mut ctx, None);

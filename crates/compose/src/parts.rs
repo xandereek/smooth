@@ -8,7 +8,7 @@ use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows::core::*;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
@@ -53,8 +53,7 @@ pub struct Frame {
     geo: CompositionRoundedRectangleGeometry,
     shape: CompositionSpriteShape,
     line: f32,
-    /// Where it stands, and until when it can be seen if it is on its way out.
-    at: Cell<Option<(Rect, Option<Instant>)>>,
+    at: Cell<Option<Rect>>,
 }
 
 impl Frame {
@@ -83,19 +82,11 @@ impl Frame {
         }
     }
     pub fn at(&self) -> Option<Rect> {
-        self.at.get().filter(|a| a.1.is_none()).map(|a| a.0)
+        self.at.get()
     }
-    /// The same, or where it is just fading.
-    pub fn seen(&self) -> Option<Rect> {
-        self.at.get().filter(|a| a.1.is_none_or(|end| Instant::now() < end)).map(|a| a.0)
-    }
-    /// Glides when it can be seen, otherwise appears in place.
+    /// Glides when it is already showing, otherwise appears in place.
     pub fn go(&self, r: Rect, radius: f32, on: Option<Spring>, time: Duration) -> Result<()> {
-        let (was, shown) = (self.seen(), self.at().is_some());
-        self.at.set(Some((r, None)));
-        if !shown {
-            fade(&self.visual, None, 1.0, time, Duration::ZERO)?;
-        }
+        let was = self.at.replace(Some(r));
         if was == Some(r) {
             return Ok(());
         }
@@ -111,6 +102,9 @@ impl Frame {
                 Self::parts(a).into_iter().try_for_each(|(n, v)| put(&self.geo, n, v))?;
             }
         }
+        if was.is_none() {
+            fade(&self.visual, None, 1.0, time, Duration::ZERO)?;
+        }
         Ok(())
     }
     fn shape_to(&self, a: Rect, on: Spring) -> Result<()> {
@@ -122,23 +116,16 @@ impl Frame {
     /// Draw in by `by` under a finger, and out again with 0.
     pub fn squeeze(&self, by: f32, on: Option<Spring>) -> Result<()> {
         let i = self.line / 2.0 + by;
-        match (self.at(), on) {
+        match (self.at.get(), on) {
             (Some(r), Some(s)) => self.shape_to(r.inset(i, i), s),
             _ => Ok(()),
         }
     }
     pub fn hide(&self, time: Duration) -> Result<()> {
-        self.hide_after(time, Duration::ZERO)
-    }
-    /// Wait a little before it fades: on the way over the gap to the next place it should not blink.
-    pub fn hide_after(&self, time: Duration, wait: Duration) -> Result<()> {
-        let Some((r, end)) = self.at.get() else { return Ok(()) };
-        let gone = Instant::now() + wait + time;
-        if end.is_some_and(|t| t <= gone) {
-            return Ok(());
+        if self.at.take().is_some() {
+            fade(&self.visual, None, 0.0, time, Duration::ZERO)?;
         }
-        self.at.set(Some((r, Some(gone))));
-        fade(&self.visual, None, 0.0, time, wait)
+        Ok(())
     }
 }
 
