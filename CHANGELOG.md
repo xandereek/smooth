@@ -2,6 +2,13 @@
 
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
+## 0.6.3
+
+### Better
+
+- Align the song progress bar in the pill with the chosen corner roundness.
+- Hide the unused clipboard expiration setting under Privacy (history stays memory-only).
+- Update README download and release links to `xandereek/smooth`.
 
 ## 0.6.2
 
