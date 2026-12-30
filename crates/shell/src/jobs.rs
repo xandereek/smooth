@@ -70,6 +70,8 @@ pub enum Msg {
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
     Copied(Copied),
+    /// A screenshot was saved to (or matched in) the user's Windows Screenshots folder.
+    ShotSaved(u64, String),
     /// Pictures dropped on the bar that were no files, and the text that came with them.
     Brought(Vec<Copied>, Option<String>),
     Downloaded(os::downloads::Download),
@@ -277,6 +279,66 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<Copied> {
         small: shot.then(|| p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
         kind: StashKind::Image(path.to_string_lossy().into_owned()),
     })
+}
+
+/// Find a `.png` file in `dir` modified within `within` of `now` (newest first), ignoring files Smooth wrote itself.
+fn recent_png(dir: &Path, now: std::time::SystemTime, within: Duration, skip: &[PathBuf]) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if skip.contains(&p) {
+                return None;
+            }
+            let png = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png"));
+            let m = png.then(|| e.metadata().ok()?.modified().ok()).flatten()?;
+            let age = now.duration_since(m).unwrap_or(Duration::ZERO);
+            (age <= within).then_some((m, p))
+        })
+        .max_by_key(|(m, _)| *m)
+        .map(|(_, p)| p)
+}
+
+/// Save `png` into `dir` as `Screenshot <stamp>.png` unless an external screenshot (e.g. from Snipping Tool)
+/// already landed there recently. `written` tracks files Smooth itself saved so rapid back-to-back
+/// screenshots are never mistakenly skipped.
+fn save_screenshot_in(dir: &Path, stamp: &str, png: &[u8], now: std::time::SystemTime, written: &mut Vec<PathBuf>) -> Option<PathBuf> {
+    if let Some(existing) = recent_png(dir, now, Duration::from_secs(4), written) {
+        return Some(existing);
+    }
+    let mut dest = dir.join(format!("Screenshot {stamp}.png"));
+    for n in 1u32..1000 {
+        if !dest.exists() {
+            break;
+        }
+        dest = dir.join(format!("Screenshot {stamp} ({n}).png"));
+    }
+    smooth_core::store::write_atomic(&dest, png).ok()?;
+    written.push(dest.clone());
+    if written.len() > 16 {
+        written.remove(0);
+    }
+    Some(dest)
+}
+
+static SAVED_SHOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Ensure a newly captured screenshot also lands in Windows' `Pictures\Screenshots` folder
+/// without duplicating files when Snipping Tool's own auto-save is active.
+pub fn save_screenshot(link: &Link, id: u64, stash_path: String) {
+    let link = link.clone();
+    thread("save-shot", move || {
+        // Give Snipping Tool's built-in auto-save a moment to finish writing first.
+        std::thread::sleep(Duration::from_millis(600));
+        let Some(dir) = os::util::screenshots_dir() else { return };
+        let Ok(bytes) = os::vault::read(&stash_path) else { return };
+        let stamp = date::stamp(os::util::local_now());
+        let mut written = SAVED_SHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(saved) = save_screenshot_in(&dir, &stamp, &bytes, std::time::SystemTime::now(), &mut written) {
+            link.send(Msg::ShotSaved(id, saved.to_string_lossy().into_owned()));
+        }
+    });
 }
 
 pub fn reads(link: &Link) {
@@ -905,5 +967,32 @@ mod tests {
             "c".into()
         });
         assert_eq!(text, "c");
+    }
+    #[test]
+    fn saves_screenshot_unless_snipping_tool_already_wrote_one() {
+        let dir = std::env::temp_dir().join(format!("smooth-shots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut written = vec![];
+
+        // First shot with no Snipping Tool file: Smooth writes it.
+        let saved = save_screenshot_in(&dir, "2026-12-30 144800", b"png-a", std::time::SystemTime::now(), &mut written).unwrap();
+        assert_eq!(saved, dir.join("Screenshot 2026-12-30 144800.png"));
+        assert_eq!(std::fs::read(&saved).unwrap(), b"png-a");
+
+        // Rapid second and third shots are NOT blocked by Smooth's own previous writes and get unique suffixes.
+        let second = save_screenshot_in(&dir, "2026-12-30 144800", b"png-b", std::time::SystemTime::now(), &mut written).unwrap();
+        assert_eq!(second, dir.join("Screenshot 2026-12-30 144800 (1).png"));
+        let third = save_screenshot_in(&dir, "2026-12-30 144800", b"png-c", std::time::SystemTime::now(), &mut written).unwrap();
+        assert_eq!(third, dir.join("Screenshot 2026-12-30 144800 (2).png"));
+        assert_eq!(std::fs::read(&third).unwrap(), b"png-c");
+
+        // If Snipping Tool writes its own fresh PNG externally, Smooth matches it and does not duplicate it.
+        let snip = dir.join("Screenshot 2026-12-30 144802.png");
+        std::fs::write(&snip, b"png-snip").unwrap();
+        let matched = save_screenshot_in(&dir, "2026-12-30 144802", b"png-dup", std::time::SystemTime::now(), &mut written).unwrap();
+        assert_eq!(matched, snip);
+        assert_eq!(std::fs::read(&snip).unwrap(), b"png-snip");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

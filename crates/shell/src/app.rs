@@ -1748,6 +1748,12 @@ impl App {
                 };
             }
             Msg::Copied(c) => self.copied(c),
+            Msg::ShotSaved(id, path) => {
+                if self.st.stash.get(id).is_some() {
+                    self.st.shot_files.insert(id, path);
+                    self.dirty |= topic::VIEW;
+                }
+            }
             Msg::Brought(all, text) => self.brought(all, text),
             Msg::Downloaded(d) => self.downloaded(d),
             Msg::Dragged => self.drag_on(),

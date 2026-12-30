@@ -63,6 +63,11 @@ pub fn data_dir() -> PathBuf {
     base.join(smooth_core::APP)
 }
 
+/// Windows' Screenshots folder (`FOLDERID_Screenshots`), falling back to `Pictures\Screenshots`.
+pub fn screenshots_dir() -> Option<PathBuf> {
+    crate::apps::known_dir(&FOLDERID_Screenshots).or_else(|| crate::apps::known_dir(&FOLDERID_Pictures).map(|p| p.join("Screenshots")))
+}
+
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }

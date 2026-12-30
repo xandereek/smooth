@@ -452,11 +452,12 @@ pub fn shot(ui: &mut Ui) {
     // Light over it would only dull the picture.
     s.glow = None;
     let keep = if i.pinned { (g::UNPIN, tr("Unpin")) } else { (g::PIN, tr("Keep")) };
+    let reveal = st.shot_files.get(&i.id).map(String::as_str).unwrap_or(p);
     let read = (st.reads == Some(true)).then(|| (g::TEXT, tr("Copy the text in it"), Act::Words(p.into())));
     for (glyph, label, act) in [
         (g::DELETE, tr("Delete"), Act::StashDelete(i.id)),
         (keep.0, keep.1, Act::StashPin(i.id)),
-        (g::FOLDER, tr("Show in folder"), Act::Reveal(p.into())),
+        (g::FOLDER, tr("Show in folder"), Act::Reveal(reveal.into())),
         (g::EDIT, tr("Draw on it"), Act::Edit(p.into())),
     ]
     .into_iter()

@@ -757,6 +757,8 @@ pub struct State {
     pub pin_drag: Option<smooth_core::start::Drag>,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
+    /// Saved files in Windows' `Pictures\Screenshots` folder keyed by stash item id.
+    pub shot_files: HashMap<u64, String>,
     pub sort: Sort,
     /// Which of them, in search, in that list and in the switcher.
     pub selected: usize,
@@ -931,6 +933,7 @@ impl State {
             own: vec![],
             todos: vec![],
             stash: Default::default(),
+            shot_files: Default::default(),
             screen: Default::default(),
             habits: Default::default(),
             accounts: vec![],

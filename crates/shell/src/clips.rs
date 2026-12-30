@@ -111,8 +111,13 @@ impl App {
         let Some(id) = self.st.stash.items.first().map(|i| i.id) else { return };
         if editing {
             self.sketch = Some(id);
-        } else if let Some(p) = c.small.filter(|_| shot) {
-            self.offer(id, p);
+        } else if shot {
+            if let Some(path) = self.st.stash.get(id).and_then(|i| i.face()).map(str::to_string) {
+                crate::jobs::save_screenshot(&self.link, id, path);
+            }
+            if let Some(p) = c.small {
+                self.offer(id, p);
+            }
         }
     }
     /// Pictures were dropped on the bar. If none of them could be read, the text that came along is better than nothing.
@@ -164,6 +169,7 @@ impl App {
                 }
             }
         }
+        self.st.shot_files.retain(|id, _| self.st.stash.get(*id).is_some());
         if self.st.shot.is_some_and(|s| self.st.stash.get(s.id).is_none()) {
             self.drop_shot();
         }
