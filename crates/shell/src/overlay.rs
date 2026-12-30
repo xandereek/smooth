@@ -778,7 +778,7 @@ impl Overlay {
         let visible_places: Vec<(Island, Rect)> = places.iter().copied().filter(|(i, _)| self.side.shows(*i)).collect();
         let keys = st
             .keys
-            .filter(|k| k.monitor == self.m.id && st.cfg.pill.keys && st.pill(self.m.id) == Pill::Media && self.side.shows(Island::Pill) && panel.is_none() && menu.is_none())
+            .filter(|k| k.monitor == self.m.id && st.cfg.pill.keys && st.cfg.pill.keys_pill && st.pill(self.m.id) == Pill::Media && self.side.shows(Island::Pill) && panel.is_none() && menu.is_none())
             .and_then(|_| layout::media_keys_rect(st, self.ctx, &visible_places))
             .map(|from| Panel { what: What::MediaKeys, monitor: self.m.id, from, owner: None });
         let whole = self.whole(st);

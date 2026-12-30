@@ -120,7 +120,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
 }
 /// Whether the floating media-controls pill should reserve room beside the music pill on `monitor`.
 fn media_keys_active(st: &State, monitor: isize) -> bool {
-    !st.cfg.bar.edge.upright() && st.cfg.pill.keys && st.keys.is_some_and(|k| k.monitor == monitor) && st.pill(monitor) == Pill::Media
+    !st.cfg.bar.edge.upright() && st.cfg.pill.keys && st.cfg.pill.keys_pill && st.keys.is_some_and(|k| k.monitor == monitor) && st.pill(monitor) == Pill::Media
 }
 /// Shift only the neighboring islands that would touch the floating media-controls pill, keeping the music pill in place.
 fn place_media_keys(placed: &[Placed<Island>], width: f32, margin: f32) -> Vec<Placed<Island>> {

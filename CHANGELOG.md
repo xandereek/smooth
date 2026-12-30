@@ -3,6 +3,16 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.4
+
+### New
+
+- Added **Music controls** under Settings → Islands → Pill to switch between the separate floating controls pill (default) and the classic inline controls inside the music pill.
+
+### Better
+
+- Fixed Start menu and list mouse-wheel scrolling so repeated notches preserve scroll momentum and glide crisply instead of stuttering from zero velocity.
+
 ## 0.7.3
 
 ### New

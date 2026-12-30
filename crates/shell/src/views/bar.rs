@@ -1183,6 +1183,10 @@ pub fn shot_place(st: &State) -> Option<Rect> {
     Some(rect(SHOT_GAP, (PILL_H - SHOT_H) / 2.0, w, SHOT_H))
 }
 
+/// How wide a key of the music is, and what is before the title (for inline pill controls).
+const KEY: f32 = 30.0;
+const COVER: f32 = 48.0;
+
 /// Size of the floating media controls pill shown beside the music pill on hover.
 pub const MEDIA_KEYS_SIZE: (f32, f32) = (106.0, PILL_H);
 
@@ -1336,14 +1340,48 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             f.gap(10.0);
             let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
             let shown = w.clamp(60.0, 210.0);
-            if singing(st) {
-                f.add(LYRIC.min(ctx.w * 0.16), |ui, r| sung(ui, st, t, r));
+            let Some(keys) = st.keys.filter(|k| k.monitor == ctx.monitor && st.cfg.pill.keys && !st.cfg.pill.keys_pill) else {
+                if singing(st) {
+                    f.add(LYRIC.min(ctx.w * 0.16), |ui, r| sung(ui, st, t, r));
+                } else {
+                    f.add(shown, |ui, r| song(ui, st, t, r));
+                }
+                f.gap(14.0);
+                f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
+                f.gap(16.0);
+                return;
+            };
+            // Inline mode: the keys take the place of the wave, and what else they need from the title.
+            let room = keys.width - COVER;
+            let left = room - 3.0 * KEY - 14.0;
+            let step = if left >= 84.0 {
+                f.add(left, |ui, r| song(ui, st, t, r));
+                f.gap(6.0);
+                KEY
             } else {
-                f.add(shown, |ui, r| song(ui, st, t, r));
+                let step = ((room - 8.0) / 3.0).clamp(KEY, KEY + 10.0);
+                f.gap(((room - 8.0 - 3.0 * step) / 2.0).max(0.0));
+                step
+            };
+            let play = if t.playing { (g::PAUSE, tr("Pause")) } else { (g::PLAY, tr("Play")) };
+            let mut all = [(t.can_prev, g::PREV, tr("Previous"), Cmd::Prev), (true, play.0, play.1, Cmd::Toggle), (t.can_next, g::NEXT, tr("Next"), Cmd::Next)];
+            if st.rtl {
+                // A song runs from left to right in every language.
+                all.reverse();
             }
-            f.gap(14.0);
-            f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
-            f.gap(16.0);
+            for (can, glyph, label, cmd) in all {
+                f.add(step, |ui, r| {
+                    let r = r.center(30.0, 30.0);
+                    if can {
+                        ui.icon_button(r, glyph, label, Act::Media(cmd));
+                    } else {
+                        // It keeps its place, so that the others keep theirs.
+                        ui.p.icon(glyph, r, 15.0, c.faint);
+                        ui.spot(r, label, 0.0, Act::None).glow = None;
+                    }
+                });
+            }
+            f.x = keys.width;
         }
         Pill::Timer => {
             let Some(t) = &st.timer else { return };

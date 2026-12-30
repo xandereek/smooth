@@ -173,7 +173,12 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
                 Pill::Idle => format!("{:?}", st.cfg.pill.at_rest),
                 p => format!("{p:?}"),
             },
-            if st.pill(monitor) == Pill::Media && bar::singing(st) { "words".to_string() } else { String::new() } + if st.pill_lies(monitor) { " lies" } else { "" },
+            match st.keys {
+                _ if st.pill(monitor) != Pill::Media => String::new(),
+                Some(k) if k.monitor == monitor && !st.cfg.pill.keys_pill => "keys".into(),
+                _ if bar::singing(st) => "words".into(),
+                _ => String::new(),
+            } + if st.pill_lies(monitor) { " lies" } else { "" },
         ),
         What::Island(i) => (format!("{i:?}"), String::new()),
         What::Note => (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}", t.note.id, t.note.title)), String::new()),
@@ -319,11 +324,13 @@ mod tests {
         let plain = pill(&st, 1);
         st.keys = Some(Keys { monitor: 1, width: 200.0, hold: false });
         assert_eq!((change(&plain, &pill(&st, 1)), change(&plain, &pill(&st, 2))), (Change::InPlace, Change::InPlace));
+        st.cfg.pill.keys_pill = false;
+        assert_eq!((change(&plain, &pill(&st, 1)), change(&plain, &pill(&st, 2))), (Change::Content, Change::InPlace));
         // The words take the place of the title, and that of the next line is no news.
         let line = |at| smooth_core::lyrics::Line { at, text: "La".into() };
         st.lyrics = Some([line(0.0), line(1.0)].into());
         let words = pill(&st, 2);
-        assert_eq!((change(&plain, &words), change(&words, &pill(&st, 1))), (Change::Content, Change::InPlace));
+        assert_eq!((change(&plain, &words), change(&words, &pill(&st, 1))), (Change::Content, Change::Content));
         st.track.as_mut().unwrap().position = 1.5;
         assert_eq!(change(&words, &pill(&st, 2)), Change::InPlace);
     }

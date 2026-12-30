@@ -2245,6 +2245,9 @@ impl App {
         (self.st.cfg.pill.keys && self.st.pill(s.m.id) == Pill::Media && s.keys_bridge().is_some_and(|b| b.contains(x, y))).then_some((s.m.id, k.width))
     }
     fn keys_delay(&self) -> u64 {
+        if !self.st.cfg.pill.keys_pill {
+            return 140;
+        }
         if self.waiting(Tick::Reveal) || self.bar_shown_at.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
             450
         } else {
@@ -2262,7 +2265,7 @@ impl App {
             }
             (None, Some(k)) => {
                 self.cancel(Tick::Keys);
-                let gone = self.shown.panel.is_some() || self.shown.menu.is_some() || self.st.pill(k.monitor) != Pill::Media;
+                let gone = !self.st.cfg.pill.keys_pill || self.shown.panel.is_some() || self.shown.menu.is_some() || self.st.pill(k.monitor) != Pill::Media;
                 if gone {
                     self.cancel(Tick::KeysHide);
                     self.st.keys = None;

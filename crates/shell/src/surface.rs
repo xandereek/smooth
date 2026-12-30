@@ -3,7 +3,7 @@
 use crate::state::{Act, Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
-use smooth_compose::glass::{fade, go, scale, zoom};
+use smooth_compose::glass::{fade, go, go_at, scale, zoom};
 use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, Verse, Wave};
 use smooth_compose::play;
 use smooth_compose::reading::reads_rtl;
@@ -13,7 +13,7 @@ use smooth_core::config::Edge;
 use smooth_core::date::Date;
 use smooth_core::start::{Target, Tile, Zone};
 use smooth_core::{rect, Rect};
-use smooth_motion::{Motion, Spring};
+use smooth_motion::{Animated, Motion, Spring};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -106,6 +106,8 @@ struct Body {
     area: Rect,
     total: f32,
     scroll: f32,
+    /// Mirrors the compositor's scroll offset so repeated wheel notches preserve velocity instead of stuttering.
+    anim: Animated,
     /// What was brought into the middle last.
     centre: Option<Rect>,
     /// A finger has pushed it: when, from where, how fast, and how it comes to rest.
@@ -158,6 +160,7 @@ impl Body {
             area,
             total,
             scroll: 0.0,
+            anim: Animated::new(0.0),
             centre: None,
             pushed: None,
             day,
@@ -170,7 +173,9 @@ impl Body {
         let tile = tile(k);
         let last = ((self.total / tile).ceil() as i32 - 1).max(0);
         // All that comes past on the way.
-        let (top, end) = self.pushed.filter(|p| p.0.elapsed().as_secs() < 2).map_or((self.scroll, self.scroll), |p| (p.1.min(self.scroll), p.1.max(self.scroll)));
+        let now_y = self.anim.value(Instant::now());
+        let (mut top, mut end) = self.pushed.filter(|p| p.0.elapsed().as_secs() < 2).map_or((self.scroll, self.scroll), |p| (p.1.min(self.scroll), p.1.max(self.scroll)));
+        (top, end) = (top.min(now_y), end.max(now_y));
         let from = (((top - tile * 0.5) / tile).floor() as i32).clamp(0, last);
         let to = (((end + self.area.h + tile * 0.5) / tile).floor() as i32).clamp(0, last);
         let kids = self.scroller.Children()?;
@@ -255,6 +260,7 @@ impl Body {
             return Ok(());
         }
         self.scroll = to;
+        self.anim.set(to);
         self.paint(cx, w, false)?;
         let spring = cx.motion.follow().filter(|_| before.is_some()).map(|s| Spring::new(s.omega * 0.6, 1.0));
         glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
@@ -335,6 +341,21 @@ impl Body {
         let x = if self.rtl { 1.0 } else { self.area.w - w - 1.0 };
         glide(&self.thumb, (x * k).round(), y * k, spring)
     }
+    /// Move the scroll mark with the same position and velocity as the scrolled content.
+    fn mark_at(&self, k: f32, from: f32, to: f32, vel: f32, spring: Option<Spring>) -> Result<()> {
+        let (_, h) = self.marked();
+        let w = if self.held { 6.0 } else { 3.0 };
+        self.thumb.SetSize(Vector2 { X: (w * k).round(), Y: h * k })?;
+        let x = (if self.rtl { 1.0 } else { self.area.w - w - 1.0 } * k).round();
+        let ratio = (self.area.h - h) / self.limit().max(1.0);
+        match spring {
+            Some(s) => {
+                go(&self.thumb, h!("Offset.X"), None, x, None, Duration::ZERO)?;
+                go_at(&self.thumb, h!("Offset.Y"), Some(from * ratio * k), to * ratio * k, Some(s), Duration::ZERO, Some(vel * ratio * k))
+            }
+            None => glide(&self.thumb, x, to * ratio * k, None),
+        }
+    }
     /// Where the mark is, and how long.
     fn marked(&self) -> (f32, f32) {
         let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0);
@@ -345,10 +366,18 @@ impl Body {
         if to == self.scroll {
             return Ok(());
         }
+        let now = Instant::now();
+        let from = self.anim.value(now);
+        let vel = self.anim.go(now, to, spring);
         (self.scroll, self.pushed) = (to, None);
         self.paint(cx, w, false)?;
-        glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
-        self.mark(cx.scale, spring)?;
+        match spring {
+            Some(s) => {
+                go_at(&self.scroller, h!("Offset.Y"), Some(-(from * cx.scale).round()), -(to * cx.scale).round(), Some(s), Duration::ZERO, Some(-vel * cx.scale))?;
+            }
+            None => glide(&self.scroller, 0.0, -(to * cx.scale).round(), None)?,
+        }
+        self.mark_at(cx.scale, from, to, vel, spring)?;
         self.glimpse(cx)
     }
     /// Go on as fast as a finger has pushed it, slower and slower, and no further than there is.
@@ -359,6 +388,7 @@ impl Body {
         }
         // With this one it neither jerks when the finger lifts nor runs over the end.
         let spring = Spring::new(speed / (to - was), 1.0);
+        self.anim.set(to);
         (self.scroll, self.pushed) = (to, Some((Instant::now(), was, speed, spring)));
         self.paint(cx, w, false)?;
         push(&self.scroller, -(to * cx.scale).round(), -speed * cx.scale, spring)?;
@@ -391,6 +421,7 @@ impl Body {
     /// Begin where the page before this one had got to.
     fn resume(&mut self, cx: &Cx, w: &What, at: f32) -> Result<()> {
         self.scroll = at.clamp(0.0, self.limit());
+        self.anim.set(self.scroll);
         self.paint(cx, w, false)?;
         glide(&self.scroller, 0.0, -(self.scroll * cx.scale).round(), None)?;
         self.mark(cx.scale, None)
@@ -1092,7 +1123,7 @@ impl Page {
     /// the other one from anywhere on the page.
     pub fn scroll(&mut self, cx: &Cx, w: &What, at: Option<(f32, f32)>, turn: crate::win::Wheel) -> Result<bool> {
         // A touchpad brings its own momentum. With a spring on top the list would trail behind the fingers.
-        let spring = cx.motion.follow().filter(|_| !turn.fine).map(|s| Spring::new(s.omega, 1.0));
+        let spring = cx.motion.follow().filter(|_| !turn.fine).map(|s| Spring::new(s.omega * 1.65, 1.0));
         match self.list(at) {
             Some(b) => b.go(cx, w, b.scroll + turn.distance(crate::win::wheel_lines(), b.area.h), spring).map(|_| true),
             None => Ok(false),
