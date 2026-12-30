@@ -3,6 +3,19 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.3
+
+### New
+
+- Floating media controls pill: hovering the music pill brings up a separate pill with Previous, Play/Pause, and Next controls beside it instead of replacing the song title, artist, album art, and waveform.
+- Neighboring bar pills glide smoothly aside only when space is needed, flipping to the left if the right side is packed, and gliding back when the controls close.
+
+### Better
+
+- Matched the media controls pill's emerge and sink motion to the bar's opening animation, with unified-bar and screen-edge hit support.
+- Balanced hover timing (`450 ms` right after an auto-hidden bar opens, `200 ms` once the bar is already open) so controls don't pop up immediately when revealing the bar.
+- Removed hover-highlight spring lag when moving between adjacent icons.
+
 ## 0.7.2
 
 ### New
