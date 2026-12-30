@@ -95,6 +95,8 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
             };
             placed = grow(&placed, i, s.0, hold, width, GAP, margin);
         }
+    } else if media_keys_active(st, ctx.monitor) {
+        placed = place_media_keys(&placed, width, margin);
     }
     let place = |p: Placed<Island>| {
         let rest = if p.kind == Island::Pill { bar::PILL_H } else { bar::H };
@@ -115,6 +117,64 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         out.iter_mut().for_each(|p| p.1 = p.1.mirror(ctx.w));
     }
     out
+}
+/// Whether the floating media-controls pill should reserve room beside the music pill on `monitor`.
+fn media_keys_active(st: &State, monitor: isize) -> bool {
+    !st.cfg.bar.edge.upright() && st.cfg.pill.keys && st.keys.is_some_and(|k| k.monitor == monitor) && st.pill(monitor) == Pill::Media
+}
+/// Shift only the neighboring islands that would touch the floating media-controls pill, keeping the music pill in place.
+fn place_media_keys(placed: &[Placed<Island>], width: f32, margin: f32) -> Vec<Placed<Island>> {
+    let Some(at) = placed.iter().position(|p| p.kind == Island::Pill) else {
+        return placed.to_vec();
+    };
+    let pill = placed[at];
+    let extra = GAP + bar::MEDIA_KEYS_SIZE.0;
+    let right_tail: f32 = placed[at + 1..].iter().map(|q| GAP + q.w).sum();
+    let left_head: f32 = placed[..at].iter().map(|q| q.w + GAP).sum();
+    let fits_right = pill.x + pill.w + extra + right_tail <= width - margin;
+    let fits_left = pill.x - extra - left_head >= margin;
+    let to_right = if fits_right {
+        true
+    } else if fits_left {
+        false
+    } else {
+        pill.x + pill.w + extra <= width - margin
+    };
+    let span = if to_right {
+        Placed { kind: Island::Pill, x: pill.x, w: pill.w + extra }
+    } else {
+        let x = (pill.x - extra).max(margin);
+        Placed { kind: Island::Pill, x, w: (pill.x + pill.w - x).max(pill.w) }
+    };
+    let mut shifted = make_room(placed, span, width, GAP, margin);
+    if let Some(p) = shifted.iter_mut().find(|p| p.kind == Island::Pill) {
+        *p = pill;
+    }
+    shifted
+}
+/// Where the hover media-controls pill opens beside the music pill, matching the side cleared in `places`.
+pub fn media_keys_rect(st: &State, ctx: Ctx, places: &[(Island, Rect)]) -> Option<Rect> {
+    let pill = places.iter().find(|(i, _)| *i == Island::Pill)?.1;
+    let (w, h) = bar::MEDIA_KEYS_SIZE;
+    let margin = st.cfg.bar.distance;
+    let y = (pill.cy() - h / 2.0).clamp(0.0, (ctx.h - h).max(0.0)).round();
+    let right = rect((pill.right() + GAP).round(), y, w, h);
+    let left = rect((pill.x - GAP - w).max(margin).round(), y, w, h);
+    let clear = |r: Rect| {
+        r.x >= margin - 0.5
+            && r.right() <= ctx.w - margin + 0.5
+            && places.iter().filter(|(i, _)| *i != Island::Pill).all(|(_, o)| r.bottom() <= o.y + 0.5 || o.bottom() <= r.y + 0.5 || r.right() + GAP - 0.5 <= o.x || o.right() + GAP - 0.5 <= r.x)
+    };
+    let (first, second) = if mirrored(st) { (left, right) } else { (right, left) };
+    if clear(first) {
+        Some(first)
+    } else if clear(second) {
+        Some(second)
+    } else if first.x >= margin - 0.5 && first.right() <= ctx.w - margin + 0.5 {
+        Some(first)
+    } else {
+        Some(second)
+    }
 }
 /// Whether the pill tells something next to an upright bar that has no place for it at rest.
 fn tells_beside(st: &State, monitor: isize) -> bool {
@@ -754,5 +814,50 @@ mod tests {
                 assert_eq!(strip(&st) - pill.far(), 4.0, "the windows end just above it");
             }
         }
+    }
+    #[test]
+    fn media_keys_shifts_only_touching_neighbors_and_flips_when_packed() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1920.0, 1080.0);
+        st.track = Some(smooth_platform::media::Track {
+            app: String::new(),
+            title: "Track".into(),
+            artist: "Artist".into(),
+            cover: None,
+            playing: true,
+            position: 0.0,
+            duration: 180.0,
+            at: std::time::Instant::now(),
+            can_next: true,
+            can_prev: true,
+            can_seek: true,
+            source: None,
+            sources: 1,
+        });
+        (st.cfg.bar.left, st.cfg.bar.right) = (vec![], vec![]);
+        st.cfg.bar.order = vec![Island::Status, Island::Pill, Island::Apps];
+
+        let rest = islands(&st, &sh, &mut ctx, None);
+        let at = |v: &[(Island, Rect)], i: Island| v.iter().find(|(k, _)| *k == i).unwrap().1;
+        st.keys = Some(crate::state::Keys { monitor: 0, width: at(&rest, Island::Pill).w, hold: false });
+        let open = islands(&st, &sh, &mut ctx, None);
+        let keys = media_keys_rect(&st, ctx, &open).unwrap();
+
+        assert_eq!(at(&open, Island::Pill), at(&rest, Island::Pill), "music pill stays put under the pointer");
+        assert_eq!(at(&open, Island::Status), at(&rest, Island::Status), "left neighbor does not move");
+        assert_eq!(keys.x, (at(&open, Island::Pill).right() + GAP).round());
+        assert!(at(&open, Island::Apps).x >= keys.right() + GAP - 0.5, "right neighbor glides aside to make room");
+
+        // When the pill sits next to a right-edge neighbor with no room to push right, controls open on the left instead.
+        (st.cfg.bar.left, st.cfg.bar.order, st.cfg.bar.right) = (vec![Island::Apps], vec![], vec![Island::Pill, Island::Status]);
+        st.keys = None;
+        let right_rest = islands(&st, &sh, &mut ctx, None);
+        st.keys = Some(crate::state::Keys { monitor: 0, width: at(&right_rest, Island::Pill).w, hold: false });
+        let right_open = islands(&st, &sh, &mut ctx, None);
+        let flipped = media_keys_rect(&st, ctx, &right_open).unwrap();
+        assert_eq!(at(&right_open, Island::Pill), at(&right_rest, Island::Pill));
+        assert_eq!(at(&right_open, Island::Status), at(&right_rest, Island::Status));
+        assert_eq!(flipped.right(), (at(&right_open, Island::Pill).x - GAP).round());
+        assert_eq!(at(&right_open, Island::Apps), at(&right_rest, Island::Apps), "distant neighbor does not move");
     }
 }

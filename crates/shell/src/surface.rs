@@ -1002,9 +1002,7 @@ impl Page {
     pub fn hover(&mut self, cx: &Cx, p: Option<Place>) -> Result<()> {
         let k = cx.scale;
         let glow = p.and_then(|p| self.spot(p).and_then(|s| Some((p, s.r, s.glow?))));
-        let (time, spring) = (cx.motion.content_in().mul_f32(0.6), cx.motion.feedback());
-        // Within a list the highlight slides, across the page it does not.
-        let near = |f: &Frame, r: Rect| spring.filter(|_| f.at().is_some_and(|a| hover_neighbors(a, r)));
+        let time = cx.motion.content_in().mul_f32(0.35);
         match glow {
             Some((Place::Chrome(_), r, q)) => {
                 if self.hover.is_none() {
@@ -1014,12 +1012,12 @@ impl Page {
                 }
                 let f = self.hover.as_ref().unwrap();
                 let r = px(r, k);
-                f.go(r, q * k, near(f, r), time)?;
+                f.go(r, q * k, None, time)?;
             }
             Some((p, r, q)) => {
                 if let Some(b) = self.part(p) {
                     let r = px(r, k);
-                    b.hover.go(r, q * k, near(&b.hover, r), time)?;
+                    b.hover.go(r, q * k, None, time)?;
                 }
             }
             None => {}
@@ -1310,6 +1308,7 @@ impl Surface {
     }
 }
 
+#[cfg(test)]
 fn hover_neighbors(a: Rect, r: Rect) -> bool {
     // Rounding both edges in px can give equal logical slots widths one pixel apart.
     let dx = (a.cx() - r.cx()).abs();

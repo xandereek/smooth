@@ -412,6 +412,9 @@ impl App {
             if let (true, Some(at)) = (over_apps, at) {
                 self.screens[n].lens_to(at);
             }
+            if self.st.keys.is_some() {
+                self.media_keys();
+            }
             return;
         }
         let was = std::mem::replace(&mut self.hover, hit);
@@ -746,7 +749,7 @@ impl App {
                 Grab::Text(*f, slot)
             }
             _ => {
-                if button == Button::Left && matches!(slot, Slot::Bar(_)) {
+                if button == Button::Left && matches!(slot, Slot::Bar(_) | Slot::Keys) {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
@@ -778,7 +781,7 @@ impl App {
     /// The glass gives way a little under the finger.
     fn squeeze(&mut self, n: usize, slot: Slot, down: bool) {
         let on = if down { self.motion.feedback() } else { self.motion.bounce() };
-        let island = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(i)) if *i != Island::Apps);
+        let island = self.screens[n].surface(slot).is_some_and(|s| matches!(s.what, What::MediaKeys) || matches!(s.what, What::Island(i) if i != Island::Apps));
         // Letting go always counts, whatever the island has become since.
         if !down || island && !self.motion.reduced {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |_, s| s.glass.press(down, on));

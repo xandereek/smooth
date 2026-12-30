@@ -83,6 +83,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Menu(_) => tr("Menu").into(),
         What::Tip(t) => t.clone(),
         What::Note => tr("Notifications").into(),
+        What::MediaKeys => tr("Music").into(),
         What::Island(i) | What::Widget(i) => settings::island_name(*i).into(),
     }
 }
@@ -126,6 +127,7 @@ pub fn topics(w: &What) -> u32 {
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
         What::Note => NOTES | ICONS,
+        What::MediaKeys => MEDIA | PILL,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | PLAYERS,
     }
 }
@@ -171,17 +173,7 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
                 Pill::Idle => format!("{:?}", st.cfg.pill.at_rest),
                 p => format!("{p:?}"),
             },
-            match st.keys {
-                _ if st.pill(monitor) != Pill::Media => String::new(),
-                Some(k) if k.monitor == monitor => "keys".into(),
-                _ => {
-                    if bar::singing(st) {
-                        "words".into()
-                    } else {
-                        String::new()
-                    }
-                }
-            } + if st.pill_lies(monitor) { " lies" } else { "" },
+            if st.pill(monitor) == Pill::Media && bar::singing(st) { "words".to_string() } else { String::new() } + if st.pill_lies(monitor) { " lies" } else { "" },
         ),
         What::Island(i) => (format!("{i:?}"), String::new()),
         What::Note => (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}", t.note.id, t.note.title)), String::new()),
@@ -218,6 +210,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
         What::Note => note::size(st, sh),
+        What::MediaKeys => bar::MEDIA_KEYS_SIZE,
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(640.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
@@ -236,7 +229,7 @@ fn swatch(t: &str) -> Option<smooth_core::color::Color> {
 /// Corner radius of glass of that size.
 pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
     let round = match what {
-        What::Island(_) => (w.min(h) / 2.0).min(24.0),
+        What::Island(_) | What::MediaKeys => (w.min(h) / 2.0).min(24.0),
         What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
@@ -263,6 +256,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),
         What::Note => note::draw(ui),
+        What::MediaKeys => bar::media_keys(ui),
         What::Tip(t) => {
             let mut a = ui.p.area();
             if let Some(c) = swatch(t) {
@@ -324,12 +318,12 @@ mod tests {
         st.track = Some(crate::state::tests::track("player", true));
         let plain = pill(&st, 1);
         st.keys = Some(Keys { monitor: 1, width: 200.0, hold: false });
-        assert_eq!((change(&plain, &pill(&st, 1)), change(&plain, &pill(&st, 2))), (Change::Content, Change::InPlace));
+        assert_eq!((change(&plain, &pill(&st, 1)), change(&plain, &pill(&st, 2))), (Change::InPlace, Change::InPlace));
         // The words take the place of the title, and that of the next line is no news.
         let line = |at| smooth_core::lyrics::Line { at, text: "La".into() };
         st.lyrics = Some([line(0.0), line(1.0)].into());
         let words = pill(&st, 2);
-        assert_eq!((change(&plain, &words), change(&words, &pill(&st, 1))), (Change::Content, Change::Content));
+        assert_eq!((change(&plain, &words), change(&words, &pill(&st, 1))), (Change::Content, Change::InPlace));
         st.track.as_mut().unwrap().position = 1.5;
         assert_eq!(change(&words, &pill(&st, 2)), Change::InPlace);
     }

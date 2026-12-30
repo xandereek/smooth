@@ -117,7 +117,7 @@ pub fn place_of(st: &State, sh: &Shared, ctx: Ctx, p: &Panel, apps: Option<Rect>
         w if in_the_middle(w) => layout::middle(ctx, s),
         w if centred(st, w) => views::start::middle(st, ctx, s),
         What::StartFolder(_) => p.from.center(s.0, s.1),
-        What::Note => p.from,
+        What::Note | What::MediaKeys => p.from,
         What::Menu(_) => layout::at(st, ctx, p.from.x, p.from.y, s),
         // Magnified apps reach above the bar.
         What::Tip(_) => layout::above(st, ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
@@ -207,6 +207,7 @@ pub struct Shown {
 pub enum Slot {
     Menu,
     Note,
+    Keys,
     Sheet,
     Pop,
     Bar(Island),
@@ -262,6 +263,8 @@ pub struct Overlay {
     sheet: Option<Surface>,
     menu: Option<Surface>,
     note: Option<Surface>,
+    keys: Option<Surface>,
+    keys_carrier: Option<Carrier>,
     tip: Option<Surface>,
     /// The picture under the pointer, and the outline and the shade of the place the window goes to.
     cargo: Option<Surface>,
@@ -354,6 +357,8 @@ impl Overlay {
             sheet: None,
             menu: None,
             note: None,
+            keys: None,
+            keys_carrier: None,
             tip: None,
             cargo: None,
             target: None,
@@ -447,7 +452,7 @@ impl Overlay {
         self.feel(st)?;
         let mut done = Ok(());
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.keys, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             // As in `refresh`, one that fails does not keep the others from it.
             done = done.and(s.redo(&cx, &self.style));
         }
@@ -553,6 +558,9 @@ impl Overlay {
                 let flat = matches!(s.what, What::Island(_)) && self.edge.turn((s.rect.w, s.rect.h)).1 <= views::bar::PILL_H && held != Some(*i);
                 s.glass.bare(whole && flat, time)?;
             }
+            if let Some(s) = &self.keys {
+                s.glass.bare(whole, time)?;
+            }
         }
         Ok(())
     }
@@ -650,12 +658,14 @@ impl Overlay {
             }
         };
         let mut shut = false;
+        let mut shifted_bar = false;
         let mut old = std::mem::take(&mut self.bar);
         for (i, r) in &places {
             let what = panel.as_ref().map(|p| &p.what).filter(|_| grown.is_some_and(|(owner, _)| owner == *i)).cloned().unwrap_or(What::Island(*i));
             match old.iter().position(|b| b.0 == *i) {
                 Some(k) => {
                     let (_, mut s) = old.remove(k);
+                    shifted_bar |= *i != Island::Pill && (s.rect.x - r.x).abs() > 0.5;
                     let held = held.is_some_and(|h| h.0 == *i);
                     let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
                     let closes = !matches!(s.what, What::Island(_)) && matches!(what, What::Island(_));
@@ -764,6 +774,55 @@ impl Overlay {
         }
         let popover = floating(&panel, false);
         let grows = if popover.as_ref().is_some_and(|p| centred(st, &p.what)) { (0.5, 0.5) } else { grow };
+        let pill_r = places.iter().find(|(i, _)| *i == Island::Pill).map(|(_, r)| *r);
+        let visible_places: Vec<(Island, Rect)> = places.iter().copied().filter(|(i, _)| self.side.shows(*i)).collect();
+        let keys = st
+            .keys
+            .filter(|k| k.monitor == self.m.id && st.cfg.pill.keys && st.pill(self.m.id) == Pill::Media && self.side.shows(Island::Pill) && panel.is_none() && menu.is_none())
+            .and_then(|_| layout::media_keys_rect(st, self.ctx, &visible_places))
+            .map(|from| Panel { what: What::MediaKeys, monitor: self.m.id, from, owner: None });
+        let whole = self.whole(st);
+        match (self.keys.as_mut(), keys) {
+            (Some(s), Some(p)) => {
+                let r = rect_of(&p);
+                note(s.update(&cx, &p.what, r, dirty, motion.follow()));
+                note(s.glass.bare(whole, motion.popover()));
+            }
+            (None, Some(p)) => {
+                let r = rect_of(&p);
+                let near = 0.85;
+                let pull = pill_r.map_or(0.0, |pill| ((self.seat(pill).middle() - self.seat(r).middle()) * 0.24).clamp(-150.0, 150.0) * self.scale);
+                let after = if shifted_bar { motion.content_out() } else { Duration::ZERO };
+                let make = || -> Result<(Surface, Carrier)> {
+                    let s = Surface::new(&cx, &self.style, size, &p.what, r, grow)?;
+                    s.glass.bare(whole, Duration::ZERO)?;
+                    let c = Carrier::new(&self.gfx, &s.glass)?;
+                    self.bars.Children()?.InsertAtTop(&c.visual)?;
+                    c.stow()?;
+                    s.glass.show()?;
+                    c.enter(self.away(st, r, pull, 0.66 - 0.36 * near), motion.emerge(near), after, motion.content_out())?;
+                    Ok((s, c))
+                };
+                match make() {
+                    Ok((s, c)) => {
+                        self.keys = Some(s);
+                        self.keys_carrier = Some(c);
+                    }
+                    Err(e) => note(Err(e)),
+                }
+            }
+            (Some(_), None) => {
+                let s = self.keys.take().unwrap();
+                let c = self.keys_carrier.take();
+                let pull = pill_r.map_or(0.0, |pill| ((self.seat(pill).middle() - self.seat(s.rect).middle()) * 0.24).clamp(-150.0, 150.0) * self.scale);
+                let run_up = motion.run_up(0.85).filter(|_| !self.alone && !self.kept_off);
+                if let Some(c) = &c {
+                    note(c.leave(self.away(st, s.rect, pull * 0.6, 0.72), motion.sink(), Duration::ZERO, motion.sinking(), run_up));
+                }
+                self.leaving.push((s, c));
+            }
+            (None, None) => {}
+        }
         let slots = [
             (&mut self.pop, popover, grows),
             (&mut self.sheet, sheet, if at_bar { grow } else { (0.5, 0.5) }),
@@ -974,7 +1033,7 @@ impl Overlay {
     }
     /// After the screen was off: nothing may be left halfway.
     pub fn settle(&self) {
-        for s in self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.note, &self.tip, &self.cargo].into_iter().flatten()) {
+        for s in self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.note, &self.keys, &self.tip, &self.cargo].into_iter().flatten()) {
             let _ = s.glass.settle();
         }
     }
@@ -1054,9 +1113,17 @@ impl Overlay {
             let r = px(r, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
-        for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.note, &self.menu].into_iter().flatten()) {
+        if let Some(s) = self.keys.as_ref().filter(|_| !self.edge.upright()) {
+            let r = px(self.to_the_edge(st, Island::Pill, s.rect), k);
+            v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
+        }
+        for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.note, &self.keys, &self.menu].into_iter().flatten()) {
             let r = px(s.rect, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(st, &s.what, (s.rect.w, s.rect.h)) * k) as i32));
+        }
+        if let Some(b) = self.keys_bridge() {
+            let r = px(b, k);
+            v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
         if v != self.region {
             let bounds = smooth_core::layout::input_bounds(&v, self.m.w, self.m.h);
@@ -1090,6 +1157,14 @@ impl Overlay {
         self.edge.place(screen, Seat { at: from, len: to - from, off: 0.0, deep })
     }
 
+    /// The narrow gap between the music pill and its floating controls pill so moving across never drops hover.
+    pub fn keys_bridge(&self) -> Option<Rect> {
+        let pill = self.surface(Slot::Bar(Island::Pill)).filter(|s| self.side.shows(Island::Pill) && s.what == What::Island(Island::Pill))?.rect;
+        let keys = self.keys.as_ref()?.rect;
+        let (l, r) = if keys.x >= pill.right() { (pill.right(), keys.x) } else { (keys.right(), pill.x) };
+        (r > l).then(|| rect(l, pill.y.min(keys.y), r - l, pill.bottom().max(keys.bottom()) - pill.y.min(keys.y)))
+    }
+
     /// The places whose list changed under its chrome since anyone asked.
     pub fn swapped(&mut self) -> Vec<Slot> {
         let mut out = vec![];
@@ -1098,7 +1173,7 @@ impl Overlay {
                 out.push(Slot::Bar(*i));
             }
         }
-        for (slot, s) in [(Slot::Pop, &mut self.pop), (Slot::Sheet, &mut self.sheet), (Slot::Menu, &mut self.menu), (Slot::Note, &mut self.note)] {
+        for (slot, s) in [(Slot::Pop, &mut self.pop), (Slot::Sheet, &mut self.sheet), (Slot::Menu, &mut self.menu), (Slot::Note, &mut self.note), (Slot::Keys, &mut self.keys)] {
             if let Some(s) = s {
                 if std::mem::take(&mut s.swapped) {
                     out.push(slot);
@@ -1114,6 +1189,7 @@ impl Overlay {
         match s {
             Slot::Menu => self.menu.as_ref(),
             Slot::Note => self.note.as_ref(),
+            Slot::Keys => self.keys.as_ref(),
             Slot::Sheet => self.sheet.as_ref(),
             Slot::Pop => self.pop.as_ref(),
             Slot::Bar(i) => self.bar.iter().find(|b| b.0 == i).map(|b| &b.1),
@@ -1125,6 +1201,7 @@ impl Overlay {
         let surface = match s {
             Slot::Menu => self.menu.as_mut(),
             Slot::Note => self.note.as_mut(),
+            Slot::Keys => self.keys.as_mut(),
             Slot::Sheet => self.sheet.as_mut(),
             Slot::Pop => self.pop.as_mut(),
             Slot::Bar(i) => self.bar.iter_mut().find(|b| b.0 == i).map(|b| &mut b.1),
@@ -1157,15 +1234,19 @@ impl Overlay {
     }
     /// What is at a point, from the top layer down.
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
-        let mut slots = vec![Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Note];
+        let mut slots = vec![Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Keys, Slot::Note];
         // An open panel covers its neighbours.
         let (open, rest): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.side.shows(b.0)).partition(|b| !matches!(b.1.what, What::Island(_)));
         slots.extend(open.into_iter().chain(rest).map(|b| Slot::Bar(b.0)));
         slots.into_iter().find_map(|s| {
             let f = self.surface(s)?;
             let below = || {
-                let What::Island(i) = f.what else { return None };
-                if !self.to_the_edge(st, i, f.rect).contains(x, y) {
+                let to_edge = match f.what {
+                    What::Island(i) => self.to_the_edge(st, i, f.rect),
+                    What::MediaKeys if !self.edge.upright() => self.to_the_edge(st, Island::Pill, f.rect),
+                    _ => return None,
+                };
+                if !to_edge.contains(x, y) {
                     return None;
                 }
                 // Out in the corner it is the button next to it that is meant.
@@ -1444,7 +1525,7 @@ impl Overlay {
             || self.shot_flight.is_some()
             || self.held.is_some()
             || self.target.iter().flatten().any(|f| f.at().is_some());
-        let furthest = self.bar.iter().map(|b| self.seat(b.1.rect).far()).fold(self.depth, f32::max);
+        let furthest = self.bar.iter().map(|b| &b.1).chain(&self.keys).map(|s| self.seat(s.rect).far()).fold(self.depth, f32::max);
         let rest = (!open).then(|| ((furthest + REACH) * self.scale).ceil() as i32);
         let full = if self.edge.upright() { self.m.w } else { self.m.h };
         let left = self.bar.iter().map(|b| b.1.glass.left(now)).max().unwrap_or_default();
@@ -1470,16 +1551,18 @@ impl Overlay {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.keys, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             soon(s.tick(now));
         }
         soon(self.band.as_ref().and_then(|b| b.tick(now).ok().flatten()));
         let mut gone = false;
         self.leaving.retain_mut(|(s, c)| {
             let t = s.tick(now);
+            let until = c.as_ref().and_then(|c| c.until().filter(|u| *u > now));
             soon(t);
-            // A surface on its way out lives until its glass is hidden.
-            let keep = s.glass.leaving();
+            soon(until);
+            // A surface on its way out lives until its glass or carrier finishes leaving.
+            let keep = s.glass.leaving() || until.is_some();
             if !keep {
                 // Tips come and go all the time, and are too small for it.
                 gone |= !matches!(s.what, What::Tip(_));
@@ -1696,5 +1779,17 @@ mod tests {
         assert_eq!(Side::of(Scene { news: true, middle: true, ..away }), Side::Pill);
         assert_eq!(Side::of(Scene { middle: true, ..away }), Side::Panel);
         assert!(Side::Pill.shows(Island::Pill) && !Side::Pill.shows(Island::Apps));
+    }
+    #[test]
+    fn media_keys_pill_opens_to_the_right_and_flips_at_screen_edge() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let st = State::new(Default::default(), look);
+        let ctx = Ctx { apps: 4, monitor: 0, w: 1920.0, h: 1080.0 };
+        let left_pill = rect(8.0, 1030.0, 220.0, views::bar::PILL_H);
+        let right = layout::media_keys_rect(&st, ctx, &[(Island::Pill, left_pill)]).unwrap();
+        assert_eq!(right, rect(236.0, 1030.0, views::bar::MEDIA_KEYS_SIZE.0, views::bar::PILL_H));
+        let edge_pill = rect(1700.0, 1030.0, 212.0, views::bar::PILL_H);
+        let flipped = layout::media_keys_rect(&st, ctx, &[(Island::Pill, edge_pill)]).unwrap();
+        assert_eq!(flipped, rect(1700.0 - layout::GAP - views::bar::MEDIA_KEYS_SIZE.0, 1030.0, views::bar::MEDIA_KEYS_SIZE.0, views::bar::PILL_H));
     }
 }

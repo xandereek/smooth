@@ -57,6 +57,8 @@ pub enum What {
     Tip(String),
     /// A notification on a card in a corner of the screen.
     Note,
+    /// Media playback controls floating beside the music pill on hover.
+    MediaKeys,
     Settings(Page),
     Welcome(u8),
 }

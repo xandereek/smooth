@@ -77,6 +77,8 @@ pub enum Tick {
     Tip,
     /// The pointer has rested on the music in the pill.
     Keys,
+    /// The pointer has left the music pill and its controls pill.
+    KeysHide,
     /// The next line of the song.
     Line,
     /// Ask for the words of what has been playing for a moment.
@@ -339,6 +341,8 @@ pub struct App {
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
+    /// When the bar last came out from hiding, so hover controls do not pop up immediately over it.
+    bar_shown_at: Option<Instant>,
     pub game: bool,
     /// Windows is in Xbox mode, which has no place for a taskbar.
     xbox: bool,
@@ -537,6 +541,7 @@ impl App {
             covered: vec![],
             reached: vec![],
             revealed: None,
+            bar_shown_at: None,
             game: false,
             xbox: false,
             explorer: taskbar::main_bar(),
@@ -1024,11 +1029,17 @@ impl App {
             Tick::Line => self.dirty |= topic::MEDIA,
             Tick::Lyrics => self.ask_lyrics(),
             // Nothing may change between press and release.
-            Tick::Keys if !matches!(self.grab, crate::input::Grab::None) => self.after(Tick::Keys, 140),
+            Tick::Keys if !matches!(self.grab, crate::input::Grab::None) => self.after(Tick::Keys, self.keys_delay()),
             Tick::Keys => {
                 if let Some((monitor, width)) = self.over_music() {
+                    self.cancel(Tick::KeysHide);
                     self.st.keys = Some(Keys { monitor, width, hold: false });
-                    self.dirty |= topic::PILL;
+                    self.dirty |= topic::PILL | topic::VIEW;
+                }
+            }
+            Tick::KeysHide => {
+                if self.over_music().is_none() && self.st.keys.take().is_some() {
+                    self.dirty |= topic::PILL | topic::VIEW;
                 }
             }
             Tick::Unhover => {
@@ -2204,28 +2215,69 @@ impl App {
     fn progress(&self) -> bool {
         self.st.cfg.pill.progress && self.sees_music()
     }
-    /// The screen where the pointer is on music in the pill, and how wide that is. On an upright bar the pill has more to
-    /// say than there is room for, whatever it is.
+    /// The screen where the pointer is on music in the pill (or on its floating controls pill / bridge), and how wide that is.
+    /// On an upright bar the pill has more to say than there is room for, whatever it is.
     fn over_music(&self) -> Option<(isize, f32)> {
-        let (win, slot @ Slot::Bar(Island::Pill), _) = self.hover? else { return None };
-        let s = self.screens.iter().find(|s| s.input == win)?;
-        let f = s.surface(slot).filter(|f| f.what == What::Island(Island::Pill))?;
-        let what = self.st.pill(s.m.id);
-        if s.edge.upright() {
-            return matches!(what, Pill::Media | Pill::Timer | Pill::Next(..) | Pill::Agents).then(|| (s.m.id, bar::pill_width(&self.st, &self.gfx.shared, s.ctx)));
+        if self.shown.panel.is_some() || self.shown.menu.is_some() {
+            return None;
         }
-        (self.st.cfg.pill.keys && what == Pill::Media).then_some((s.m.id, f.rect.w))
-    }
-    /// Its keys come when the pointer rests there, not when it passes by, and go with it.
-    pub fn media_keys(&mut self) {
-        match (self.over_music(), self.st.keys) {
-            (Some(o), Some(k)) if o.0 == k.monitor => {}
-            (None, None) => self.cancel(Tick::Keys),
-            (_, Some(_)) => {
-                self.st.keys = None;
-                self.dirty |= topic::PILL;
+        if let Some((win, slot, _)) = self.hover {
+            let s = self.screens.iter().find(|s| s.input == win)?;
+            match slot {
+                Slot::Bar(Island::Pill) => {
+                    let f = s.surface(slot).filter(|f| f.what == What::Island(Island::Pill))?;
+                    let what = self.st.pill(s.m.id);
+                    if s.edge.upright() {
+                        return matches!(what, Pill::Media | Pill::Timer | Pill::Next(..) | Pill::Agents).then(|| (s.m.id, bar::pill_width(&self.st, &self.gfx.shared, s.ctx)));
+                    }
+                    return (self.st.cfg.pill.keys && what == Pill::Media).then_some((s.m.id, f.rect.w));
+                }
+                Slot::Keys => {
+                    let k = self.st.keys.filter(|k| k.monitor == s.m.id)?;
+                    return (self.st.cfg.pill.keys && self.st.pill(s.m.id) == Pill::Media).then_some((s.m.id, k.width));
+                }
+                _ => return None,
             }
-            (Some(_), None) if !self.waiting(Tick::Keys) => self.after(Tick::Keys, 140),
+        }
+        let k = self.st.keys?;
+        let (win, x, y) = self.pointer?;
+        let s = self.screens.iter().find(|s| s.input == win && s.m.id == k.monitor)?;
+        (self.st.cfg.pill.keys && self.st.pill(s.m.id) == Pill::Media && s.keys_bridge().is_some_and(|b| b.contains(x, y))).then_some((s.m.id, k.width))
+    }
+    fn keys_delay(&self) -> u64 {
+        if self.waiting(Tick::Reveal) || self.bar_shown_at.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+            450
+        } else {
+            200
+        }
+    }
+    /// Its controls pill comes when the pointer rests on music, stays while crossing to it, and leaves after a short grace delay.
+    pub fn media_keys(&mut self) {
+        let delay = self.keys_delay();
+        match (self.over_music(), self.st.keys) {
+            (Some(o), Some(k)) if o.0 == k.monitor => self.cancel(Tick::KeysHide),
+            (None, None) => {
+                self.cancel(Tick::Keys);
+                self.cancel(Tick::KeysHide);
+            }
+            (None, Some(k)) => {
+                self.cancel(Tick::Keys);
+                let gone = self.shown.panel.is_some() || self.shown.menu.is_some() || self.st.pill(k.monitor) != Pill::Media;
+                if gone {
+                    self.cancel(Tick::KeysHide);
+                    self.st.keys = None;
+                    self.dirty |= topic::PILL | topic::VIEW;
+                } else if !self.waiting(Tick::KeysHide) {
+                    self.after(Tick::KeysHide, 180);
+                }
+            }
+            (Some(_), Some(_)) => {
+                self.cancel(Tick::KeysHide);
+                self.st.keys = None;
+                self.dirty |= topic::PILL | topic::VIEW;
+                self.after(Tick::Keys, delay);
+            }
+            (Some(_), None) if !self.waiting(Tick::Keys) => self.after(Tick::Keys, delay),
             _ => {}
         }
     }
@@ -2569,8 +2621,8 @@ impl App {
             let menu = self.shown.menu.as_ref().is_some_and(|p| p.monitor == id);
             // A screenshot preview can float above the pill while the other islands stay hidden.
             let shot = panel.is_some() && self.panel() == Some(&What::Shot);
-            // Nor does the pill, while it is pointed at.
-            let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
+            // Nor does the pill, while it or its controls pill is pointed at.
+            let pointed = s.side == Side::Pill && (matches!(self.hover, Some((w, Slot::Bar(Island::Pill) | Slot::Keys, _)) if w == s.input) || self.st.keys.is_some_and(|k| k.monitor == id));
             let side = Side::of(Scene {
                 away,
                 revealed: self.revealed == Some(id),
@@ -2579,6 +2631,9 @@ impl App {
                 news: pointed || shot || self.news(id, full),
             });
             if s.side != side {
+                if matches!(s.side, Side::Gone | Side::Panel) && matches!(side, Side::Here | Side::Pill) {
+                    self.bar_shown_at = Some(Instant::now());
+                }
                 let from = self.along(&self.screens[n]);
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
                 self.dirty |= topic::CLOCK;
@@ -2626,7 +2681,7 @@ impl App {
     }
     fn near(&self, s: &Overlay) -> bool {
         // The pill of an upright bar can be much deeper than the others.
-        let on_it = s.edge.upright() && matches!(self.hover, Some((w, Slot::Bar(_), _)) if w == s.input);
+        let on_it = matches!(self.hover, Some((w, Slot::Keys, _)) if w == s.input) || s.edge.upright() && matches!(self.hover, Some((w, Slot::Bar(_), _)) if w == s.input);
         on_it || self.depth(s).is_some_and(|d| (d as f32) < (72.0 + self.st.cfg.bar.distance) * s.scale)
     }
 
@@ -2692,6 +2747,9 @@ impl App {
         self.clear_tray_menu();
         self.close_menu();
         self.cancel(Tick::Unhover);
+        self.cancel(Tick::Keys);
+        self.cancel(Tick::KeysHide);
+        self.st.keys = None;
         // A screen that has just lost its bar cannot show anything.
         let monitor = monitor.filter(|m| self.screen(*m).is_some()).unwrap_or_else(|| match &self.shown.panel {
             Some(p) => p.monitor,
@@ -2960,6 +3018,9 @@ impl App {
         }
         self.shown.tip = None;
         self.cancel(Tick::Tip);
+        self.cancel(Tick::Keys);
+        self.cancel(Tick::KeysHide);
+        self.st.keys = None;
         self.show_focus(None);
         match what {
             What::Menu(Menu::Power) => self.st.can_hibernate = util::session::can_hibernate(),

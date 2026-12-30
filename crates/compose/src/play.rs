@@ -59,6 +59,10 @@ impl Carrier {
         scale(&self.visual, None, to.scale, on, after)?;
         fade_late(&self.visual, 0.0, time, after)
     }
+    /// When a carrier that is leaving finishes disappearing.
+    pub fn until(&self) -> Option<Instant> {
+        self.gone.get()
+    }
 }
 
 /// Leave the ground and land again, squashed a little on both occasions. `to`: how far it gets, in one of the four
