@@ -3,6 +3,20 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.8.0
+
+### New
+
+- **Liquid Glass** (new default, automatically enabled when updating from 0.7.x): real-time hardware Direct3D 11 glass shader with a 5-pass Dual-Kawase blur pyramid, curved lens refraction, color-preserving luminance transmission, subtle Apple-style corner specular arcs, and pointer-reactive rim shimmer across bar pills and floating panels.
+- **Liquid backdrop** setting under Settings → Appearance to choose between **Live windows** (real-time window refraction) and **Wallpaper** (capture-safe wallpaper refraction), with automatic wallpaper fallback during power saving or protected screens.
+
+### Better
+
+- Captured screenshots now also save to your `Pictures\Screenshots` folder automatically (without duplicating Snipping Tool's own saves), and **Show in folder** opens the saved file directly.
+- Keeping the floating music controls pill open now locks the music pill's width so skipping forward or backward never shifts or closes the controls under your cursor.
+- Clicking a wide Quick Settings tile (**Sound**, **Wi-Fi**, **Bluetooth**, **VPN**) now opens its expanded page, while clicking the round icon on the left toggles or mutes it.
+- Pressing `Esc` inside any Quick Settings sub-page (**Sound**, **Wi-Fi**, **Bluetooth**, **VPN**, **Power**, **Tray**) now goes back to the main Quick Settings view instead of closing the whole panel.
+
 ## 0.7.4
 
 ### New
