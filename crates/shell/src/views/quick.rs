@@ -290,7 +290,7 @@ fn head(ui: &mut Ui, a: &mut Rect, title: &str, switch: Option<(bool, Act)>) {
     ui.text(title, h, 15.0, 600, ui.c.text);
 }
 
-/// A wide tile: the left part switches, the arrow leads further.
+/// A wide tile: clicking the tile opens its expanded view when available, while clicking the round icon toggles it.
 #[allow(clippy::too_many_arguments)]
 fn wide(ui: &mut Ui, r: Rect, t: Tile, glyph: char, title: &str, sub: &str, on: bool, act: Act, more: Option<Act>) {
     let c = ui.c;
@@ -299,20 +299,28 @@ fn wide(ui: &mut Ui, r: Rect, t: Tile, glyph: char, title: &str, sub: &str, on: 
     } else {
         ui.plate(r, 17.0, c.card);
     }
-    // Some have nothing to switch and only lead further.
-    let role = if matches!(act, Act::Open(_) | Act::Url(_)) { Role::Button } else { Role::Toggle(on) };
-    let s = ui.spot(r, &pair(title, sub), 17.0, act);
-    s.role = role;
+    let has_more = more.is_some();
+    let has_toggle = !matches!(act, Act::Open(_) | Act::Url(_));
+    let (card_act, icon_act) = match more {
+        Some(m) if has_toggle => (m, Some(act)),
+        _ => (act, None),
+    };
+    let s = ui.spot(r, &pair(title, sub), 17.0, card_act);
+    s.role = if icon_act.is_none() && has_toggle { Role::Toggle(on) } else { Role::Button };
     s.alt = page(t);
     let mut a = r.inset(11.0, 0.0);
     let i = a.cut_left(36.0).center(36.0, 36.0);
     ui.p.circle(i.cx(), i.cy(), 18.0, if on { c.accent } else { c.track });
     ui.p.icon(glyph, i, 16.0, if on { c.on_accent } else { c.text });
+    if let Some(toggle) = icon_act {
+        let icon = ui.spot(i, title, 18.0, toggle);
+        icon.role = Role::Toggle(on);
+        icon.alt = page(t);
+    }
     a.cut_left(10.0);
-    if let Some(m) = more {
+    if has_more {
         let b = a.cut_right(22.0);
         ui.p.icon(g::RIGHT, b, 11.0, c.dim);
-        ui.spot(rect(b.x - 6.0, r.y, r.right() - b.x + 6.0, r.h), &pair(title, tr("more")), 17.0, m);
     }
     ui.text(title, rect(a.x, a.cy() - 18.0, a.w, 18.0), 13.0, 600, c.text);
     ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, c.dim);
@@ -982,5 +990,19 @@ mod tests {
         let (area, whole) = out.body.unwrap();
         let list = easel.draw(&st, ctx, (area.w, whole), |ui| body(ui, Quick::Main));
         assert!(area.h < whole && list.spots.last().unwrap().r.bottom() == whole);
+    }
+    #[test]
+    fn wide_tile_opens_details_on_body_and_toggles_on_icon() {
+        use crate::ui::tests::{screen, state, Easel};
+        let mut st = state();
+        st.cfg.quick.tiles = vec![Tile::Sound];
+        let ctx = screen(1080.0);
+        let out = Easel::new().draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        let card = out.spots.iter().find(|s| s.r.w > 100.0 && matches!(s.act, Act::Open(What::Quick(Quick::Sound)))).unwrap();
+        let hit = |x, y| out.spots.iter().rfind(|s| s.r.contains(x, y)).map(|s| &s.act);
+        // Clicking the round icon on the left mutes; clicking anywhere else on the card opens Sound.
+        assert!(matches!(hit(card.r.x + 29.0, card.r.cy()), Some(Act::Mute)));
+        assert!(matches!(hit(card.r.cx(), card.r.cy()), Some(Act::Open(What::Quick(Quick::Sound)))));
+        assert!(matches!(hit(card.r.right() - 12.0, card.r.cy()), Some(Act::Open(What::Quick(Quick::Sound)))));
     }
 }

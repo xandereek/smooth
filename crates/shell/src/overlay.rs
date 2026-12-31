@@ -9,7 +9,7 @@ use crate::win;
 use smooth_compose::painter::Shared;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
-use smooth_compose::{Backdrop, Bitmap, Gfx, Glass, GlassStyle, Layer, Shape, Thumbs};
+use smooth_compose::{Backdrop, Bitmap, Gfx, Glass, GlassStyle, Layer, LiquidEngine, LiquidParams, LiquidShape, LiquidTarget, Shape, Thumbs};
 use smooth_core::color::Color;
 use smooth_core::config::{Backing, Corner, Edge, Island, StartAt, SwitcherAt, TrayDrop, Zone};
 use smooth_core::layout::Seat;
@@ -250,6 +250,8 @@ pub struct Overlay {
     touch: Touch,
     style: GlassStyle,
     wall: Option<Layer>,
+    liquid: Option<LiquidTarget>,
+    liquid_excluded: bool,
     lens: Lens,
     thumbs: Thumbs,
     thumbs_at: Option<Instant>,
@@ -345,6 +347,8 @@ impl Overlay {
             touch,
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), edge.inward(-1.0))?,
             wall: None,
+            liquid: None,
+            liquid_excluded: false,
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
             thumbs_at: None,
@@ -433,10 +437,40 @@ impl Overlay {
         let ((x, y), (left, top), (right, bottom)) = (point(at.0, at.1), point(r.x, r.y), point(r.right(), r.bottom()));
         (x, y, RECT { left, top, right, bottom })
     }
+}
 
-    /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
-    pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
-        let backdrop = match wall {
+/// Inputs for configuring per-screen Liquid Glass in `Overlay::restyle`.
+pub struct LiquidSetup<'a> {
+    pub engine: &'a Rc<LiquidEngine>,
+    pub live: bool,
+    pub wall: Option<&'a Rc<Bitmap>>,
+}
+
+impl Overlay {
+    /// Glass made of a Liquid Glass swapchain, a blurred picture of the wallpaper, live blur, or a plain colour.
+    pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>, liquid: Option<LiquidSetup<'_>>) -> Result<()> {
+        let mut backdrop = None;
+        let mut exclude = false;
+        if !solid {
+            if let Some(LiquidSetup { engine, live, wall: raw_wall }) = liquid {
+                if self.liquid.as_ref().is_none_or(|t| !t.same_engine(engine)) {
+                    self.liquid = LiquidTarget::new(engine.clone(), &self.gfx.compositor, self.m.id, self.m.w as u32, self.m.h as u32, live).ok();
+                }
+                if let Some(target) = &mut self.liquid {
+                    target.set_live(live);
+                    if let Some(w) = raw_wall.filter(|_| !live || !target.has_backdrop() || !target.live_active()) {
+                        target.set_wallpaper(w.w, w.h, &w.bgra);
+                    }
+                    exclude = live && target.live_active();
+                    backdrop = Some(Backdrop::Liquid(target.brush()));
+                }
+            }
+        }
+        if backdrop.is_none() {
+            self.liquid = None;
+        }
+        self.set_capture_excluded(exclude);
+        let backdrop = backdrop.unwrap_or(match wall {
             _ if solid => Backdrop::Solid,
             Some(b) => {
                 let l = self.gfx.layer()?;
@@ -447,7 +481,7 @@ impl Overlay {
                 Backdrop::Wallpaper(brush)
             }
             None => Backdrop::Live,
-        };
+        });
         self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st), self.edge.inward(-1.0))?;
         self.feel(st)?;
         let mut done = Ok(());
@@ -464,6 +498,79 @@ impl Overlay {
             self.bars.Children()?.Remove(&l.visual)?;
         }
         done.and(self.touch.tint(Self::glow(st)))
+    }
+
+    fn set_capture_excluded(&mut self, on: bool) {
+        if std::mem::replace(&mut self.liquid_excluded, on) != on {
+            win::exclude_from_capture(self.show, on);
+        }
+    }
+
+    /// Update the Liquid Glass swapchain for this screen. Returns true while animations or live desktop
+    /// duplication want periodic polling.
+    pub fn render_liquid(&mut self, st: &State, now: Instant, cursor: (i32, i32), fallback_wall: Option<&Rc<Bitmap>>) -> bool {
+        if self.side == Side::Gone || self.out || self.liquid.is_none() {
+            return false;
+        }
+        let whole = self.whole(st);
+        let mut shapes = Vec::with_capacity(16);
+        let mut animating = false;
+        let mut push_glass = |g: &Glass| {
+            let sh = g.shape(now);
+            if sh.rect.w > 1.0 && sh.rect.h > 1.0 {
+                shapes.push(LiquidShape { rect: sh.rect, radius: sh.radius });
+            }
+            animating |= !g.settled(now);
+        };
+        if whole {
+            if let Some(b) = self.band.as_ref().filter(|b| b.visible() || b.leaving()) {
+                push_glass(b);
+            }
+        }
+        for (i, s) in &self.bar {
+            if !self.side.shows(*i) || !(s.glass.visible() || s.glass.leaving()) {
+                continue;
+            }
+            // In unified-bar mode, flat bar islands share the band's glass; expanded panels keep their own.
+            let flat = matches!(s.what, What::Island(_)) && self.edge.turn((s.rect.w, s.rect.h)).1 <= views::bar::PILL_H;
+            if whole && flat {
+                continue;
+            }
+            push_glass(&s.glass);
+        }
+        if !whole {
+            if let Some(s) = self.keys.as_ref().filter(|s| s.glass.visible() || s.glass.leaving()) {
+                push_glass(&s.glass);
+            }
+        }
+        for s in [&self.pop, &self.sheet, &self.note, &self.menu, &self.tip, &self.cargo].into_iter().flatten() {
+            if s.glass.visible() || s.glass.leaving() {
+                push_glass(&s.glass);
+            }
+        }
+        for (s, _) in &self.leaving {
+            if s.glass.visible() || s.glass.leaving() {
+                push_glass(&s.glass);
+            }
+        }
+        let pointer = (smooth_platform::util::monitor_at(cursor.0, cursor.1) == self.m.id).then_some(((cursor.0 - self.m.x) as f32, (cursor.1 - self.m.y) as f32));
+        let params = LiquidParams::from_palette(&st.pal, self.scale, pointer);
+        let mut want_poll = animating;
+        let mut live_now = false;
+        if let Some(target) = &mut self.liquid {
+            let was_live = target.live_active();
+            let _ = target.poll_desktop();
+            live_now = target.live_active();
+            if was_live && !live_now {
+                if let Some(w) = fallback_wall {
+                    target.set_wallpaper(w.w, w.h, &w.bgra);
+                }
+            }
+            let _ = target.render(&shapes, params);
+            want_poll |= live_now || !self.leaving.is_empty();
+        }
+        self.set_capture_excluded(live_now);
+        want_poll
     }
 
     /// Keep maximised windows off the bar.
@@ -1625,6 +1732,8 @@ impl Overlay {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        self.set_capture_excluded(false);
+        self.liquid = None;
         self.thumbs.clear();
         self.strip = None;
         crate::uia::forget(self.input);

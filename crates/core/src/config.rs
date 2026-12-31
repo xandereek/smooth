@@ -132,7 +132,7 @@ choice!(
     /// The date on the bar: `Thu 14`, the short one of Windows, or that one with the day of the week in front.
     DateShows { Day, Windows, Full, Off }
 );
-choice!(Glass { Live, Wallpaper, Solid });
+choice!(Glass { Live, Liquid, Wallpaper, Solid });
 choice!(
     /// The thin line around the glass.
     Border { Normal, Clear, Off }
@@ -454,6 +454,8 @@ impl Default for Switcher {
 pub struct Look {
     pub theme: Theme,
     pub glass: Glass,
+    /// In Liquid Glass mode, refract live windows behind the bar (`true`) or only the wallpaper (`false`).
+    pub liquid_live: bool,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
     /// How dark the shadows are, in per cent. At 0 there are none.
@@ -1118,7 +1120,8 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             theme: Theme::Auto,
-            glass: Glass::Live,
+            glass: Glass::Liquid,
+            liquid_live: true,
             tint: 0.62,
             shadows: 75.0,
             corners: 65.0,
@@ -1406,6 +1409,13 @@ impl Config {
         // Up to 0.6 a week began on Monday or on Sunday, whatever Windows said.
         if let Some(monday) = t.get("general").filter(|g| g.get("week").is_none()).and_then(|g| g.get("week_starts_monday")?.as_bool()) {
             c.general.week = if monday { Week::Monday } else { Week::Sunday };
+        }
+        // Up to 0.7 there was no Liquid Glass; upgrade existing glass configs once to Liquid while keeping
+        // explicit Solid choices and any post-0.8 choice (once `liquid_live` has been written).
+        if let Some(l) = t.get("look") {
+            if l.get("liquid_live").is_none() && matches!(c.look.glass, Glass::Live | Glass::Wallpaper) {
+                c.look.glass = Glass::Liquid;
+            }
         }
         c.repair();
         c
@@ -1870,6 +1880,16 @@ mod tests {
             assert_eq!(c.bar.order.iter().filter(|i| **i == must).count(), 1);
         }
         assert_eq!(Config::parse("not toml ["), Config::default());
+    }
+    #[test]
+    fn liquid_glass_is_default_and_upgrades_pre_0_8_configs() {
+        assert_eq!(Config::default().look.glass, Glass::Liquid);
+        assert_eq!(Config::parse("[look]\nglass = \"live\"\n").look.glass, Glass::Liquid);
+        assert_eq!(Config::parse("[look]\nglass = \"wallpaper\"\n").look.glass, Glass::Liquid);
+        assert_eq!(Config::parse("[look]\nglass = \"solid\"\n").look.glass, Glass::Solid);
+        // Once saved by 0.8+ (`liquid_live` present), choosing Live or Wallpaper is respected.
+        assert_eq!(Config::parse("[look]\nglass = \"live\"\nliquid_live = true\n").look.glass, Glass::Live);
+        assert_eq!(Config::parse("[look]\nglass = \"wallpaper\"\nliquid_live = false\n").look.glass, Glass::Wallpaper);
     }
     #[test]
     fn one_unknown_entry_does_not_cost_the_list() {

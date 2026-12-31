@@ -1341,10 +1341,16 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
             let shown = w.clamp(60.0, 210.0);
             let Some(keys) = st.keys.filter(|k| k.monitor == ctx.monitor && st.cfg.pill.keys && !st.cfg.pill.keys_pill) else {
+                // Keep the music pill's width locked while the separate controls pill is open so
+                // skipping tracks never shifts the controls pill out from under the pointer.
+                let locked = st
+                    .keys
+                    .filter(|k| k.monitor == ctx.monitor && k.width > 0.0 && st.cfg.pill.keys && st.cfg.pill.keys_pill && !st.cfg.bar.edge.upright())
+                    .map(|k| (k.width - (8.0 + 28.0 + 10.0 + 14.0 + 26.0 + 16.0)).max(60.0));
                 if singing(st) {
-                    f.add(LYRIC.min(ctx.w * 0.16), |ui, r| sung(ui, st, t, r));
+                    f.add(locked.unwrap_or_else(|| LYRIC.min(ctx.w * 0.16)), |ui, r| sung(ui, st, t, r));
                 } else {
-                    f.add(shown, |ui, r| song(ui, st, t, r));
+                    f.add(locked.unwrap_or(shown), |ui, r| song(ui, st, t, r));
                 }
                 f.gap(14.0);
                 f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
@@ -1967,5 +1973,40 @@ mod tests {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+    #[test]
+    fn music_pill_keeps_width_while_separate_controls_pill_is_open() {
+        use super::*;
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 1, w: 1920.0, h: 1080.0 };
+        let mut st = State::new(Default::default(), plain());
+        st.cfg.pill.keys = true;
+        st.cfg.pill.keys_pill = true;
+        st.track = Some(smooth_platform::media::Track {
+            app: String::new(),
+            title: "Short".into(),
+            artist: "Art".into(),
+            playing: true,
+            can_prev: true,
+            can_next: true,
+            can_seek: true,
+            position: 0.0,
+            duration: 180.0,
+            at: std::time::Instant::now(),
+            cover: None,
+            source: None,
+            sources: 1,
+        });
+        let initial = size(&st, &sh, ctx, Island::Pill).0;
+        st.keys = Some(Keys { monitor: 1, width: initial, hold: false });
+
+        // Skipping to a much longer title keeps the pill locked at `initial` while controls are open.
+        st.track.as_mut().unwrap().title = "A Very Long Remastered Song Title That Normally Expands The Pill".into();
+        assert_eq!(size(&st, &sh, ctx, Island::Pill).0, initial);
+
+        // Once the pointer leaves and `st.keys` clears, the pill expands to the new song's width.
+        st.keys = None;
+        let natural = size(&st, &sh, ctx, Island::Pill).0;
+        assert!(natural > initial + 40.0, "{natural} vs {initial}");
     }
 }

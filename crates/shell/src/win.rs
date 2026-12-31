@@ -572,6 +572,12 @@ pub fn visible(h: isize, on: bool) {
         let _ = ShowWindow(hwnd(h), if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
 }
+/// Hide our overlay from DXGI Desktop Duplication (and screen capture) while Live Liquid Glass is active.
+pub fn exclude_from_capture(h: isize, on: bool) {
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd(h), if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+    }
+}
 pub fn raise(h: isize) {
     unsafe {
         // The picture of what is being dragged stays above us. Behind one that is not topmost we would not be either.

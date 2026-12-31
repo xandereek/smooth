@@ -350,6 +350,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
         Page::Look => &[
             "look.theme",
             "look.glass",
+            "look.liquid_live",
             "look.tint",
             "look.shadows",
             "look.corners",
@@ -579,9 +580,15 @@ fn look(l: &mut List) {
             l.pick(
                 tr("Background"),
                 tr("Live blurs what is behind; wallpaper costs less"),
-                picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
+                picks!(cfg.look.glass, look.glass; "Liquid" => Glass::Liquid, tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
             );
-            if cfg.look.glass == Glass::Live && st.saving() {
+            if cfg.look.glass == Glass::Liquid {
+                if st.saving() {
+                    l.note(tr("Power is being saved, so the glass is made from the wallpaper for now."));
+                } else {
+                    l.pick("Liquid backdrop", "Live refracts windows; Wallpaper shows in screenshots", picks!(cfg.look.liquid_live, look.liquid_live; "Live windows" => true, "Wallpaper" => false));
+                }
+            } else if cfg.look.glass == Glass::Live && st.saving() {
                 l.note(tr("Power is being saved, so the glass is made from the wallpaper for now."));
             }
         } else {

@@ -1471,6 +1471,10 @@ impl App {
                         self.forget_password();
                         self.dirty |= topic::VIEW;
                     }
+                    _ if matches!(self.panel(), Some(What::Quick(q)) if *q != Quick::Main) => {
+                        let monitor = self.shown.panel.as_ref().map(|p| p.monitor);
+                        self.open(What::Quick(Quick::Main), monitor, None);
+                    }
                     _ => self.close(true),
                 }
                 return;

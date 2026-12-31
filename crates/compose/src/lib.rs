@@ -3,6 +3,7 @@
 pub mod effect;
 pub mod gfx;
 pub mod glass;
+pub mod liquid;
 pub mod painter;
 pub mod parts;
 pub mod play;
@@ -11,5 +12,6 @@ pub mod thumbs;
 
 pub use gfx::{Gfx, Layer};
 pub use glass::{Backdrop, Glass, GlassStyle, Shape};
+pub use liquid::{LiquidEngine, LiquidParams, LiquidShape, LiquidTarget};
 pub use painter::{Align, Bitmap, Painter, TextStyle};
 pub use thumbs::Thumbs;
