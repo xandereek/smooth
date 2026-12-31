@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Power::*;
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::SystemServices::{GUID_ACTIVE_POWERSCHEME, GUID_CONSOLE_DISPLAY_STATE, GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS, GUID_POWER_SAVING_STATUS};
@@ -572,12 +572,6 @@ pub fn visible(h: isize, on: bool) {
         let _ = ShowWindow(hwnd(h), if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
 }
-/// Hide our overlay from DXGI Desktop Duplication (and screen capture) while Live Liquid Glass is active.
-pub fn exclude_from_capture(h: isize, on: bool) {
-    unsafe {
-        let _ = SetWindowDisplayAffinity(hwnd(h), if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
-    }
-}
 pub fn raise(h: isize) {
     unsafe {
         // The picture of what is being dragged stays above us. Behind one that is not topmost we would not be either.
@@ -598,6 +592,28 @@ pub fn below(h: isize, other: isize) {
 pub fn destroy(h: isize) {
     unsafe {
         let _ = DestroyWindow(hwnd(h));
+    }
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut std::ffi::c_void,
+    cb_data: usize,
+}
+const WCA_EXCLUDED_FROM_DDA: u32 = 24;
+type SetWindowCompositionAttributeFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
+
+/// Exclude a window from DXGI Desktop Duplication only (`WCA_EXCLUDED_FROM_DDA`), keeping
+/// `WDA_NONE` so screenshots and Windows Graphics Capture (`Win+Shift+S`, OBS WGC, etc.) still see it.
+pub fn exclude_from_dda(h: isize, exclude: bool) -> bool {
+    unsafe {
+        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else { return false };
+        let Some(proc) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return false };
+        let set_attr: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
+        let mut on = BOOL(i32::from(exclude));
+        let mut data = WindowCompositionAttribData { attrib: WCA_EXCLUDED_FROM_DDA, pv_data: (&mut on as *mut BOOL).cast(), cb_data: std::mem::size_of::<BOOL>() };
+        set_attr(hwnd(h), &mut data).as_bool()
     }
 }
 /// Make the thread that owns a window look at the list of events.

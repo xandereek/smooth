@@ -586,7 +586,11 @@ fn look(l: &mut List) {
                 if st.saving() {
                     l.note(tr("Power is being saved, so the glass is made from the wallpaper for now."));
                 } else {
-                    l.pick("Liquid backdrop", "Live refracts windows; Wallpaper shows in screenshots", picks!(cfg.look.liquid_live, look.liquid_live; "Live windows" => true, "Wallpaper" => false));
+                    l.pick(
+                        "Liquid backdrop",
+                        "Live refracts apps (visible in snips/WGC); Wallpaper is always shareable",
+                        picks!(cfg.look.liquid_live, look.liquid_live; "Live windows" => true, "Wallpaper" => false),
+                    );
                 }
             } else if cfg.look.glass == Glass::Live && st.saving() {
                 l.note(tr("Power is being saved, so the glass is made from the wallpaper for now."));

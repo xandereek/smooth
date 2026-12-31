@@ -292,6 +292,25 @@ pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
     }
     within(ctx, rect(if st.rtl { x - s.0 } else { x }, if y + s.1 > ctx.h - MARGIN { y - s.1 } else { y }, s.0, s.1))
 }
+/// Beside a parent menu row: to its right (or left in RTL), flipping sides if it would hit the screen edge.
+pub fn beside(st: &State, ctx: Ctx, anchor: Rect, s: (f32, f32)) -> Rect {
+    let gap = 6.0;
+    let right = anchor.right() + gap;
+    let left = anchor.x - gap - s.0;
+    let x = if st.rtl {
+        if left >= MARGIN {
+            left
+        } else {
+            right
+        }
+    } else if right + s.0 <= ctx.w - MARGIN {
+        right
+    } else {
+        left
+    };
+    let y = if anchor.y + s.1 <= ctx.h - MARGIN { anchor.y } else { anchor.bottom() - s.1 };
+    within(ctx, rect(x, y, s.0, s.1))
+}
 /// The same place on an island that slides back because the panel next to it closes.
 pub fn follow_island(edge: Edge, at: (f32, f32), was: Rect, is: Rect) -> (f32, f32) {
     let ((x, y), (was, is), (len, _)) = (edge.turn(at), (edge.turn((was.x, was.y)).0, edge.turn((is.x, is.y)).0), edge.turn((is.w, is.h)));

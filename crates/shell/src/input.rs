@@ -386,7 +386,7 @@ impl App {
 
     fn modal_allows(&self, slot: Slot) -> bool {
         if self.shown.menu.is_some() {
-            slot == Slot::Menu
+            matches!(slot, Slot::Menu | Slot::SubMenu)
         } else {
             self.st.start_folder.is_none() || slot == Slot::Sheet
         }
@@ -649,7 +649,7 @@ impl App {
         self.end_peek();
         self.show_focus(None);
         let hit = self.screens[n].hit(&self.st, x, y);
-        if let Some(menu) = self.shown.menu.as_ref().filter(|_| !matches!(hit, Some((Slot::Menu, _)))) {
+        if let Some(menu) = self.shown.menu.as_ref().filter(|_| !matches!(hit, Some((Slot::Menu | Slot::SubMenu, _)))) {
             let open = match &menu.what {
                 What::Menu(Menu::App(id)) => Some(id.as_str()),
                 _ => None,
@@ -1450,6 +1450,7 @@ impl App {
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
         match k {
             VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if ctrl && !menu && self.move_tile(k) => return,
+            VK_ESCAPE if self.shown.submenu.is_some() => return self.close_submenu(),
             VK_ESCAPE if menu => return self.leave_menu(),
             VK_ESCAPE if self.st.start_folder.is_some() => {
                 if self.st.field == Some(Field::FolderName) {
@@ -1484,6 +1485,7 @@ impl App {
             VK_LEFT | VK_RIGHT if searching && !menu && !ctrl && !shift && self.search_side(k) => return,
             // The letters stand in rows, other menus are read down.
             VK_UP | VK_DOWN if menu && !letters => return self.step(if k == VK_UP { -1 } else { 1 }),
+            VK_LEFT | VK_RIGHT if self.shown.submenu.is_some() && !ctrl && !shift && self.ahead(k) == VK_LEFT => return self.close_submenu(),
             VK_UP | VK_DOWN if searching && self.focus.is_none() => {
                 let n = self.st.results.len().min(crate::views::start::ROWS);
                 if n > 0 {
@@ -1513,6 +1515,12 @@ impl App {
                 return self.press_focus(false);
             }
             VK_APPS | VK_F10 if (k == VK_APPS || shift) && !menu => return self.press_focus(true),
+            _ if menu && !ctrl && !win::held(VK_MENU) => {
+                if let Some((act, at)) = self.menu_accelerator(k.0) {
+                    self.key_used = true;
+                    return self.act(act, at);
+                }
+            }
             _ => {}
         }
         if let (Some(f), None) = (self.st.field, self.focus) {
@@ -1531,6 +1539,17 @@ impl App {
             VK_DOWN => self.go(0.0, 1.0),
             _ => {}
         }
+    }
+    /// Look up a single-key accelerator for the topmost open system/power menu.
+    fn menu_accelerator(&self, key: u16) -> Option<(Act, At)> {
+        let (slot, m) = match (&self.shown.submenu, &self.shown.menu) {
+            (Some(sub), _) => (Slot::SubMenu, sub),
+            (None, Some(root)) => (Slot::Menu, root),
+            (None, None) => return None,
+        };
+        let What::Menu(menu) = &m.what else { return None };
+        let act = crate::views::menu::shortcut(menu, key, self.st.can_hibernate)?;
+        Some((act, At { monitor: m.monitor, slot, from: m.from, x: m.from.x, y: m.from.y }))
     }
     /// The arrow that means the same in a row that begins at the right.
     pub fn ahead(&self, k: VIRTUAL_KEY) -> VIRTUAL_KEY {
@@ -1595,9 +1614,9 @@ impl App {
     }
     /// The surface that has the keyboard.
     pub fn front(&self) -> Option<(usize, Slot)> {
-        let p = self.shown.menu.as_ref().or(self.shown.panel.as_ref())?;
+        let p = self.shown.submenu.as_ref().or(self.shown.menu.as_ref()).or(self.shown.panel.as_ref())?;
         let n = self.screens.iter().position(|s| s.m.id == p.monitor)?;
-        let slot = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().find(|s| self.screens[n].surface(*s).is_some());
+        let slot = [Slot::SubMenu, Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().find(|s| self.screens[n].surface(*s).is_some());
         Some((n, slot.or_else(|| crate::overlay::panel_grows_from(&self.st, p).map(Slot::Bar))?))
     }
     /// Move the focus along the reading order.
@@ -1647,13 +1666,13 @@ impl App {
     }
     /// To the next entry of the menu that begins with a letter.
     fn menu_letter(&mut self, l: char) {
-        let Some((n, Slot::Menu)) = self.front() else { return };
-        let Some(s) = self.screens[n].surface(Slot::Menu) else { return };
+        let Some((n, slot @ (Slot::SubMenu | Slot::Menu))) = self.front() else { return };
+        let Some(s) = self.screens[n].surface(slot) else { return };
         let order = s.page.order();
-        let from = self.focus.filter(|f| f.1 == Slot::Menu).and_then(|f| order.iter().position(|p| *p == f.2)).map_or(0, |i| i + 1);
+        let from = self.focus.filter(|f| f.1 == slot).and_then(|f| order.iter().position(|p| *p == f.2)).map_or(0, |i| i + 1);
         let begins = |p: &&Place| s.page.spot(**p).is_some_and(|s| s.label.chars().next().is_some_and(|c| c.to_uppercase().next() == Some(l)));
         if let Some(p) = order[from..].iter().chain(&order[..from]).find(begins).copied() {
-            self.focus_on(n, Slot::Menu, p);
+            self.focus_on(n, slot, p);
         }
     }
     fn focus_on(&mut self, n: usize, slot: Slot, p: Place) {

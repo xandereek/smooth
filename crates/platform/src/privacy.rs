@@ -61,7 +61,13 @@ fn using(what: &str) -> Vec<String> {
 /// Can others see the screen? Windows knows when a presentation goes on, when a second screen shows the same, and which
 /// programs take the picture of the screen through it. Those that take it from the graphics card go unnoticed.
 pub fn shared() -> bool {
-    crate::wins::presenting() || crate::power::duplicated() || !using("graphicsCaptureProgrammatic").is_empty()
+    let capture = |k| {
+        using(k).into_iter().any(|p| {
+            let low = p.to_ascii_lowercase();
+            !low.contains("screensketch") && !low.contains("screenclippinghost")
+        })
+    };
+    crate::wins::presenting() || crate::power::duplicated() || capture("graphicsCaptureProgrammatic") || capture("graphicsCaptureWithoutBorder")
 }
 
 /// The processes that get pictures from a camera.

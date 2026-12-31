@@ -51,6 +51,8 @@ struct LiquidCb {
 pub struct LiquidShape {
     pub rect: Rect,
     pub radius: f32,
+    /// Current screen-space hover lift offset `(dx, dy)` in physical pixels.
+    pub lift: (f32, f32),
 }
 
 /// Visual parameters passed to the Liquid Glass shader for one frame.
@@ -70,14 +72,14 @@ impl LiquidParams {
             0.0
         } else if pal.dark {
             if pal.rim.0.a >= 0.25 {
-                0.78
+                0.92
             } else {
-                0.42
+                0.66
             }
         } else if pal.rim.0.r <= 0.5 {
-            0.82
+            0.88
         } else {
-            0.55
+            0.72
         };
         Self { tint: pal.tint, scale, rim_alpha, dark: pal.dark, pointer }
     }
@@ -249,12 +251,6 @@ pub struct LiquidTarget {
     _half_tex: ID3D11Texture2D,
     half_rtv: ID3D11RenderTargetView,
     half_srv: ID3D11ShaderResourceView,
-    _qtr_tex: ID3D11Texture2D,
-    qtr_rtv: ID3D11RenderTargetView,
-    qtr_srv: ID3D11ShaderResourceView,
-    _eighth_tex: ID3D11Texture2D,
-    eighth_rtv: ID3D11RenderTargetView,
-    eighth_srv: ID3D11ShaderResourceView,
     _blur_tex: ID3D11Texture2D,
     blur_rtv: ID3D11RenderTargetView,
     blur_srv: ID3D11ShaderResourceView,
@@ -329,8 +325,6 @@ impl LiquidTarget {
 
             let (sharp_tex, _, sharp_srv) = make_tex(&engine.device, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, false)?;
             let (half_tex, half_rtv, half_srv) = make_tex(&engine.device, (w / 2).max(1), (h / 2).max(1), DXGI_FORMAT_B8G8R8A8_UNORM, true)?;
-            let (qtr_tex, qtr_rtv, qtr_srv) = make_tex(&engine.device, (w / 4).max(1), (h / 4).max(1), DXGI_FORMAT_B8G8R8A8_UNORM, true)?;
-            let (eighth_tex, eighth_rtv, eighth_srv) = make_tex(&engine.device, (w / 8).max(1), (h / 8).max(1), DXGI_FORMAT_B8G8R8A8_UNORM, true)?;
             let (blur_tex, blur_rtv, blur_srv) = make_tex(&engine.device, (w / 2).max(1), (h / 2).max(1), DXGI_FORMAT_B8G8R8A8_UNORM, true)?;
             let dupl = live.then(|| engine.duplicate_output(monitor)).flatten();
 
@@ -346,12 +340,6 @@ impl LiquidTarget {
                 _half_tex: half_tex,
                 half_rtv: half_rtv.ok_or_else(Error::empty)?,
                 half_srv,
-                _qtr_tex: qtr_tex,
-                qtr_rtv: qtr_rtv.ok_or_else(Error::empty)?,
-                qtr_srv,
-                _eighth_tex: eighth_tex,
-                eighth_rtv: eighth_rtv.ok_or_else(Error::empty)?,
-                eighth_srv,
                 _blur_tex: blur_tex,
                 blur_rtv: blur_rtv.ok_or_else(Error::empty)?,
                 blur_srv,
@@ -489,8 +477,6 @@ impl LiquidTarget {
             let ctx = &self.engine.ctx;
             let (fw, fh) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
             let (hw, hh) = ((self.size.0 / 2).max(1) as f32, (self.size.1 / 2).max(1) as f32);
-            let (qw, qh) = ((self.size.0 / 4).max(1) as f32, (self.size.1 / 4).max(1) as f32);
-            let (ew, eh) = ((self.size.0 / 8).max(1) as f32, (self.size.1 / 8).max(1) as f32);
             ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.engine.vs, None);
             ctx.PSSetSamplers(0, Some(&[Some(self.engine.sampler.clone())]));
@@ -509,12 +495,9 @@ impl LiquidTarget {
                 Ok(())
             };
 
-            // 5-pass Dual-Kawase pyramid: sharp -> half (kept as soft frost) -> quarter -> eighth -> quarter -> blur (deep creamy blur).
-            pass(&self.sharp_srv, (fw, fh), &self.half_rtv, (hw, hh), &self.engine.ps_down, 1.6)?;
-            pass(&self.half_srv, (hw, hh), &self.qtr_rtv, (qw, qh), &self.engine.ps_down, 1.9)?;
-            pass(&self.qtr_srv, (qw, qh), &self.eighth_rtv, (ew, eh), &self.engine.ps_down, 2.0)?;
-            pass(&self.eighth_srv, (ew, eh), &self.qtr_rtv, (qw, qh), &self.engine.ps_up, 2.0)?;
-            pass(&self.qtr_srv, (qw, qh), &self.blur_rtv, (hw, hh), &self.engine.ps_up, 1.9)?;
+            // 2-pass Dual-Kawase pyramid: `half` (~2.2 px crisp pill defocus) -> `blur` (~5.5 px panel frost).
+            pass(&self.sharp_srv, (fw, fh), &self.half_rtv, (hw, hh), &self.engine.ps_down, 1.0)?;
+            pass(&self.half_srv, (hw, hh), &self.blur_rtv, (hw, hh), &self.engine.ps_up, 1.6)?;
             ctx.PSSetShaderResources(0, Some(&[None]));
             Ok(())
         }
@@ -535,7 +518,7 @@ impl LiquidTarget {
         let has_bg = if self.has_backdrop { 1.0 } else { 0.0 };
         for (dst, s) in arr.iter_mut().zip(shapes.iter().take(count)) {
             dst.rect = [s.rect.x, s.rect.y, s.rect.w, s.rect.h];
-            dst.extra = [s.radius, has_bg, 0.0, 0.0];
+            dst.extra = [s.radius, has_bg, s.lift.0, s.lift.1];
         }
         let ptr = params.pointer.unwrap_or((-10_000.0, -10_000.0));
         let cb = LiquidCb {

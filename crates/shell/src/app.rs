@@ -2071,7 +2071,9 @@ impl App {
         !self.st.look.transparency || self.st.contrast.is_some() || self.st.cfg.look.glass == Glass::Solid
     }
     fn wallpaper_glass(&self) -> bool {
-        self.st.cfg.look.glass == Glass::Wallpaper || (matches!(self.st.cfg.look.glass, Glass::Live | Glass::Liquid) && (!util::live_glass() || self.st.saving()))
+        self.st.cfg.look.glass == Glass::Wallpaper
+            || (self.st.cfg.look.glass == Glass::Liquid && (!self.st.cfg.look.liquid_live || !util::live_glass() || self.st.saving()))
+            || (self.st.cfg.look.glass == Glass::Live && (!util::live_glass() || self.st.saving()))
     }
     fn liquid_glass(&self) -> bool {
         !self.solid() && self.st.cfg.look.glass == Glass::Liquid && !self.st.saving()
@@ -3033,8 +3035,15 @@ impl App {
         self.st.wifi_show = false;
         self.st.drafts.remove(&Field::WifiPassword);
     }
+    pub fn close_submenu(&mut self) {
+        if self.shown.submenu.take().is_some() {
+            self.show_focus(None);
+            self.dirty |= topic::VIEW;
+        }
+    }
     pub fn close_menu(&mut self) {
-        if self.shown.menu.take().is_some() {
+        let had = self.shown.submenu.take().is_some() | self.shown.menu.take().is_some();
+        if had {
             self.show_focus(None);
             self.dirty |= topic::VIEW;
         }
@@ -3047,7 +3056,17 @@ impl App {
             self.hand_back();
         }
     }
+    /// Open a layered submenu beside the currently open menu (keeping the parent menu visible underneath).
+    pub fn open_submenu(&mut self, what: What, monitor: isize, from: Rect) {
+        self.show_focus(None);
+        if what == What::Menu(Menu::Power) {
+            self.st.can_hibernate = util::session::can_hibernate();
+        }
+        self.shown.submenu = Some(Panel { what, monitor, from, owner: None });
+        self.dirty |= topic::VIEW;
+    }
     pub fn open_menu(&mut self, what: What, monitor: isize, x: f32, y: f32) {
+        self.shown.submenu = None;
         self.clear_tray_menu();
         // What was asked for another menu does not belong into this one.
         jobs::DOCUMENTS.next();

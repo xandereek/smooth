@@ -100,14 +100,31 @@ impl App {
         }
     }
     pub fn act(&mut self, a: Act, at: At) {
-        // A menu is gone once something was chosen from it.
-        let chosen = at.slot == Slot::Menu;
+        // A menu is gone once something was chosen from it, except opening a layered submenu.
+        let submenu = at.slot == Slot::Menu && matches!(a, Act::Open(What::Menu(_)));
+        let chosen = matches!(at.slot, Slot::Menu | Slot::SubMenu) && !submenu;
         if chosen {
             self.close_menu();
         }
         let done = chosen && brings_nothing(&a);
         match a {
             Act::None | Act::Slide(_) => {}
+            Act::Open(What::Menu(m)) if submenu => {
+                let target = What::Menu(m);
+                let anchor = self
+                    .screen(at.monitor)
+                    .and_then(|s| {
+                        let parent = s.surface(Slot::Menu)?;
+                        let row = parent.page.out.spots.iter().find(|sp| matches!(&sp.act, Act::Open(w) if *w == target)).map(|sp| sp.r.offset(parent.rect.x, parent.rect.y));
+                        Some(match row {
+                            Some(r) => rect(parent.rect.x, r.y, parent.rect.w, r.h),
+                            None if at.from.w > 0.0 => rect(parent.rect.x, at.from.y, parent.rect.w, at.from.h),
+                            None => rect(parent.rect.x, parent.rect.bottom() - 40.0, parent.rect.w, 34.0),
+                        })
+                    })
+                    .unwrap_or_else(|| rect(at.x, at.y, 0.0, 0.0));
+                self.open_submenu(target, at.monitor, anchor);
+            }
             Act::Open(What::Menu(m)) => {
                 let mut point = (at.x, at.y);
                 // A menu of the bar has nothing to do with the panel that is open next to it.

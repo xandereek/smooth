@@ -32,7 +32,7 @@ pub fn span(d: Duration) -> TimeSpan {
 pub enum Backdrop {
     /// What is behind the window, blurred live by the compositor.
     Live,
-    /// Real-time D3D11 Liquid Glass swapchain brush (screen-aligned, includes refraction, tint, and rim).
+    /// Full-surface D3D11 Liquid Glass: crystal refraction, RGB chromatic dispersion, and specular rim.
     Liquid(CompositionBrush),
     /// The wallpaper, blurred once. Placed at the origin of the overlay.
     Wallpaper(CompositionBrush),
@@ -222,6 +222,8 @@ impl Glass {
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
         let c = &self.gfx.compositor;
         let liquid = matches!(s.backdrop, Backdrop::Liquid(_)) && p.edge.is_none();
+        let live_host = matches!(s.backdrop, Backdrop::Live);
+        let screen_backdrop = matches!(s.backdrop, Backdrop::Wallpaper(_)) || liquid;
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
@@ -235,22 +237,22 @@ impl Glass {
                     self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
                 }
             }
-            Backdrop::Liquid(b) | Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
-            Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
+            Backdrop::Liquid(b) if p.edge.is_none() => self.backdrop.SetBrush(b)?,
+            Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
+            Backdrop::Liquid(_) | Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
         }
         if let Some(f) = &*self.frost.borrow() {
-            let live = matches!(s.backdrop, Backdrop::Live);
-            if live {
+            if live_host {
                 let src = CompositionEffectSourceParameter::Create(h!("below"))?;
                 let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;
                 brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
                 f.SetBrush(&brush)?;
             }
-            f.SetIsVisible(live)?;
+            f.SetIsVisible(live_host)?;
         }
-        // Screen-aligned backdrops (wallpaper and Liquid Glass swapchain) span the whole overlay.
+        // Wallpaper and Liquid backdrops span the whole overlay; live host backdrop follows the glass shape.
         let expr = |e: &HSTRING| self.expr(e);
-        if matches!(s.backdrop, Backdrop::Wallpaper(_) | Backdrop::Liquid(_)) {
+        if screen_backdrop {
             self.backdrop.StopAnimation(h!("Offset"))?;
             self.backdrop.StopAnimation(h!("Size"))?;
             self.backdrop.SetOffset(Vector3::default())?;
@@ -266,6 +268,7 @@ impl Glass {
         tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
         self.tint.SetBrush(&tint)?;
         self.tint.SetIsVisible(!liquid)?;
+        self.tint.SetOpacity(1.0)?;
 
         let rim = c.CreateLinearGradientBrush()?;
         rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
@@ -402,6 +405,10 @@ impl Glass {
         let r = self.target().rect;
         self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
         scale(&self.root, None, if down { 0.955 } else { 1.0 }, on, Duration::ZERO)
+    }
+    /// Current hover lift offset in physical pixels.
+    pub fn lifted(&self) -> (f32, f32) {
+        self.lifted.get()
     }
     /// Rise towards the pointer by so many pixels; none to lie down again.
     pub fn lift(&self, by: (f32, f32), on: Option<Spring>) -> Result<()> {

@@ -118,6 +118,7 @@ pub fn place_of(st: &State, sh: &Shared, ctx: Ctx, p: &Panel, apps: Option<Rect>
         w if centred(st, w) => views::start::middle(st, ctx, s),
         What::StartFolder(_) => p.from.center(s.0, s.1),
         What::Note | What::MediaKeys => p.from,
+        What::Menu(_) if p.from.w > 0.0 => layout::beside(st, ctx, p.from, s),
         What::Menu(_) => layout::at(st, ctx, p.from.x, p.from.y, s),
         // Magnified apps reach above the bar.
         What::Tip(_) => layout::above(st, ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
@@ -194,6 +195,8 @@ impl Side {
 pub struct Shown {
     pub panel: Option<Panel>,
     pub menu: Option<Panel>,
+    /// A layered submenu opened from `menu` (e.g. `Win+X` -> `Shut down or sign out`).
+    pub submenu: Option<Panel>,
     pub tip: Option<Panel>,
     /// The colour preview outlives hover and the bar itself.
     pub picker: Option<Panel>,
@@ -205,6 +208,7 @@ pub struct Shown {
 /// The layers of a screen, from the top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
+    SubMenu,
     Menu,
     Note,
     Keys,
@@ -251,7 +255,6 @@ pub struct Overlay {
     style: GlassStyle,
     wall: Option<Layer>,
     liquid: Option<LiquidTarget>,
-    liquid_excluded: bool,
     lens: Lens,
     thumbs: Thumbs,
     thumbs_at: Option<Instant>,
@@ -264,6 +267,7 @@ pub struct Overlay {
     pop: Option<Surface>,
     sheet: Option<Surface>,
     menu: Option<Surface>,
+    submenu: Option<Surface>,
     note: Option<Surface>,
     keys: Option<Surface>,
     keys_carrier: Option<Carrier>,
@@ -348,7 +352,6 @@ impl Overlay {
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), edge.inward(-1.0))?,
             wall: None,
             liquid: None,
-            liquid_excluded: false,
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
             thumbs_at: None,
@@ -360,6 +363,7 @@ impl Overlay {
             pop: None,
             sheet: None,
             menu: None,
+            submenu: None,
             note: None,
             keys: None,
             keys_carrier: None,
@@ -449,44 +453,70 @@ pub struct LiquidSetup<'a> {
 impl Overlay {
     /// Glass made of a Liquid Glass swapchain, a blurred picture of the wallpaper, live blur, or a plain colour.
     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>, liquid: Option<LiquidSetup<'_>>) -> Result<()> {
+        let wall_brush: Option<CompositionBrush> = if !solid {
+            match wall {
+                Some(b) => {
+                    let l = self.gfx.layer()?;
+                    l.paint(b.w as f32, b.h as f32, 1.0, |p| p.image(b, p.area(), 0.0, 1.0))?;
+                    l.stretch()?;
+                    let brush = l.brush().cast()?;
+                    self.wall = Some(l);
+                    Some(brush)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let mut backdrop = None;
-        let mut exclude = false;
+        let mut dda_excluded = false;
         if !solid {
             if let Some(LiquidSetup { engine, live, wall: raw_wall }) = liquid {
+                let actual_live = if live {
+                    if win::exclude_from_dda(self.show, true) {
+                        let _ = win::exclude_from_dda(self.input, true);
+                        dda_excluded = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 if self.liquid.as_ref().is_none_or(|t| !t.same_engine(engine)) {
-                    self.liquid = LiquidTarget::new(engine.clone(), &self.gfx.compositor, self.m.id, self.m.w as u32, self.m.h as u32, live).ok();
+                    self.liquid = LiquidTarget::new(engine.clone(), &self.gfx.compositor, self.m.id, self.m.w as u32, self.m.h as u32, actual_live).ok();
                 }
                 if let Some(target) = &mut self.liquid {
-                    target.set_live(live);
-                    if let Some(w) = raw_wall.filter(|_| !live || !target.has_backdrop() || !target.live_active()) {
+                    target.set_live(actual_live);
+                    if let Some(w) = raw_wall.filter(|_| !actual_live || !target.has_backdrop() || !target.live_active()) {
                         target.set_wallpaper(w.w, w.h, &w.bgra);
                     }
-                    exclude = live && target.live_active();
                     backdrop = Some(Backdrop::Liquid(target.brush()));
                 }
             }
         }
+        if !dda_excluded {
+            let _ = win::exclude_from_dda(self.show, false);
+            let _ = win::exclude_from_dda(self.input, false);
+        }
         if backdrop.is_none() {
             self.liquid = None;
         }
-        self.set_capture_excluded(exclude);
-        let backdrop = backdrop.unwrap_or(match wall {
+        let backdrop = backdrop.unwrap_or(match wall_brush {
             _ if solid => Backdrop::Solid,
-            Some(b) => {
-                let l = self.gfx.layer()?;
-                l.paint(b.w as f32, b.h as f32, 1.0, |p| p.image(b, p.area(), 0.0, 1.0))?;
-                l.stretch()?;
-                let brush = l.brush().cast()?;
-                self.wall = Some(l);
-                Backdrop::Wallpaper(brush)
-            }
+            Some(brush) => Backdrop::Wallpaper(brush),
             None => Backdrop::Live,
         });
         self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st), self.edge.inward(-1.0))?;
         self.feel(st)?;
         let mut done = Ok(());
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.keys, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self
+            .bar
+            .iter_mut()
+            .map(|b| &mut b.1)
+            .chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.submenu, &mut self.note, &mut self.keys, &mut self.tip, &mut self.cargo].into_iter().flatten())
+        {
             // As in `refresh`, one that fails does not keep the others from it.
             done = done.and(s.redo(&cx, &self.style));
         }
@@ -498,12 +528,6 @@ impl Overlay {
             self.bars.Children()?.Remove(&l.visual)?;
         }
         done.and(self.touch.tint(Self::glow(st)))
-    }
-
-    fn set_capture_excluded(&mut self, on: bool) {
-        if std::mem::replace(&mut self.liquid_excluded, on) != on {
-            win::exclude_from_capture(self.show, on);
-        }
     }
 
     /// Update the Liquid Glass swapchain for this screen. Returns true while animations or live desktop
@@ -518,7 +542,7 @@ impl Overlay {
         let mut push_glass = |g: &Glass| {
             let sh = g.shape(now);
             if sh.rect.w > 1.0 && sh.rect.h > 1.0 {
-                shapes.push(LiquidShape { rect: sh.rect, radius: sh.radius });
+                shapes.push(LiquidShape { rect: sh.rect, radius: sh.radius, lift: g.lifted() });
             }
             animating |= !g.settled(now);
         };
@@ -543,7 +567,7 @@ impl Overlay {
                 push_glass(&s.glass);
             }
         }
-        for s in [&self.pop, &self.sheet, &self.note, &self.menu, &self.tip, &self.cargo].into_iter().flatten() {
+        for s in [&self.pop, &self.sheet, &self.note, &self.menu, &self.submenu, &self.tip, &self.cargo].into_iter().flatten() {
             if s.glass.visible() || s.glass.leaving() {
                 push_glass(&s.glass);
             }
@@ -556,11 +580,10 @@ impl Overlay {
         let pointer = (smooth_platform::util::monitor_at(cursor.0, cursor.1) == self.m.id).then_some(((cursor.0 - self.m.x) as f32, (cursor.1 - self.m.y) as f32));
         let params = LiquidParams::from_palette(&st.pal, self.scale, pointer);
         let mut want_poll = animating;
-        let mut live_now = false;
         if let Some(target) = &mut self.liquid {
             let was_live = target.live_active();
             let _ = target.poll_desktop();
-            live_now = target.live_active();
+            let live_now = target.live_active();
             if was_live && !live_now {
                 if let Some(w) = fallback_wall {
                     target.set_wallpaper(w.w, w.h, &w.bgra);
@@ -569,7 +592,6 @@ impl Overlay {
             let _ = target.render(&shapes, params);
             want_poll |= live_now || !self.leaving.is_empty();
         }
-        self.set_capture_excluded(live_now);
         want_poll
     }
 
@@ -708,7 +730,7 @@ impl Overlay {
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
-        let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
+        let (panel, menu, submenu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.submenu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
         let card = self.card(st).map(|c| Panel { what: What::Note, monitor: self.m.id, from: layout::corner(st, self.ctx, c, views::size(st, &sh, self.ctx, &What::Note)), owner: None });
         // On a screen where its island is left out, a panel floats.
         let owner = |p: &Panel| panel_grows_from(st, p).filter(|o| st.islands_on(self.m.id).any(|i| i == *o));
@@ -935,6 +957,7 @@ impl Overlay {
             (&mut self.sheet, sheet, if at_bar { grow } else { (0.5, 0.5) }),
             // It opens to where one reads on.
             (&mut self.menu, menu, (st.rtl as u8 as f32, 0.0)),
+            (&mut self.submenu, submenu, (st.rtl as u8 as f32, 0.0)),
             (&mut self.note, card, (0.5, 0.5)),
             (&mut self.tip, tip, grow),
         ];
@@ -994,6 +1017,7 @@ impl Overlay {
                         continue;
                     }
                     let at = match &p.what {
+                        What::Menu(_) if p.from.w > 0.0 => (r.x.clamp(p.from.x, p.from.right()), p.from.cy()),
                         What::Menu(_) => (p.from.x, p.from.y),
                         _ if anchor == (0.5, 0.5) => (r.cx(), r.cy()),
                         What::Switcher => foot(r),
@@ -1140,7 +1164,7 @@ impl Overlay {
     }
     /// After the screen was off: nothing may be left halfway.
     pub fn settle(&self) {
-        for s in self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.note, &self.keys, &self.tip, &self.cargo].into_iter().flatten()) {
+        for s in self.bar.iter().map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu, &self.submenu, &self.note, &self.keys, &self.tip, &self.cargo].into_iter().flatten()) {
             let _ = s.glass.settle();
         }
     }
@@ -1224,7 +1248,7 @@ impl Overlay {
             let r = px(self.to_the_edge(st, Island::Pill, s.rect), k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
-        for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.note, &self.keys, &self.menu].into_iter().flatten()) {
+        for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.note, &self.keys, &self.menu, &self.submenu].into_iter().flatten()) {
             let r = px(s.rect, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(st, &s.what, (s.rect.w, s.rect.h)) * k) as i32));
         }
@@ -1280,7 +1304,9 @@ impl Overlay {
                 out.push(Slot::Bar(*i));
             }
         }
-        for (slot, s) in [(Slot::Pop, &mut self.pop), (Slot::Sheet, &mut self.sheet), (Slot::Menu, &mut self.menu), (Slot::Note, &mut self.note), (Slot::Keys, &mut self.keys)] {
+        for (slot, s) in
+            [(Slot::Pop, &mut self.pop), (Slot::Sheet, &mut self.sheet), (Slot::Menu, &mut self.menu), (Slot::SubMenu, &mut self.submenu), (Slot::Note, &mut self.note), (Slot::Keys, &mut self.keys)]
+        {
             if let Some(s) = s {
                 if std::mem::take(&mut s.swapped) {
                     out.push(slot);
@@ -1294,6 +1320,7 @@ impl Overlay {
     }
     pub fn surface(&self, s: Slot) -> Option<&Surface> {
         match s {
+            Slot::SubMenu => self.submenu.as_ref(),
             Slot::Menu => self.menu.as_ref(),
             Slot::Note => self.note.as_ref(),
             Slot::Keys => self.keys.as_ref(),
@@ -1306,6 +1333,7 @@ impl Overlay {
     pub fn with<R>(&mut self, st: &State, motion: Motion, s: Slot, f: impl FnOnce(&Cx, &mut Surface) -> R) -> Option<R> {
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let surface = match s {
+            Slot::SubMenu => self.submenu.as_mut(),
             Slot::Menu => self.menu.as_mut(),
             Slot::Note => self.note.as_mut(),
             Slot::Keys => self.keys.as_mut(),
@@ -1318,7 +1346,7 @@ impl Overlay {
     /// Where a tray icon goes that is let go at this point. `pinned`: it was taken from the bar.
     pub fn tray_drop(&self, st: &State, (x, y): (f32, f32), key: &str, pinned: bool) -> TrayDrop {
         // Open panels are not the bar, even where they lie on it.
-        let panels = [&self.menu, &self.sheet, &self.pop].into_iter().flatten().chain(self.bar.iter().map(|b| &b.1).filter(|s| !matches!(s.what, What::Island(_))));
+        let panels = [&self.submenu, &self.menu, &self.sheet, &self.pop].into_iter().flatten().chain(self.bar.iter().map(|b| &b.1).filter(|s| !matches!(s.what, What::Island(_))));
         if let Some(s) = panels.into_iter().find(|s| s.rect.contains(x, y)) {
             let over = s.page.out.spots.iter().find(|p| p.drag.is_some() && p.r.inset(-2.0, -2.0).offset(s.rect.x, s.rect.y).contains(x, y));
             return over.and_then(|p| p.drag.clone()).map_or(TrayDrop::Keep, TrayDrop::Among);
@@ -1341,7 +1369,7 @@ impl Overlay {
     }
     /// What is at a point, from the top layer down.
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
-        let mut slots = vec![Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Keys, Slot::Note];
+        let mut slots = vec![Slot::SubMenu, Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Keys, Slot::Note];
         // An open panel covers its neighbours.
         let (open, rest): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.side.shows(b.0)).partition(|b| !matches!(b.1.what, What::Island(_)));
         slots.extend(open.into_iter().chain(rest).map(|b| Slot::Bar(b.0)));
@@ -1625,7 +1653,7 @@ impl Overlay {
     /// Cover no more of the screen than what is drawn needs. Whoever lets you pick a window, like the Snipping Tool,
     /// takes the topmost one under the pointer, and would find nothing but ours. Returns when to look again.
     fn fit(&mut self, now: Instant) -> Option<Instant> {
-        let open = [&self.pop, &self.sheet, &self.menu, &self.note, &self.tip, &self.cargo].into_iter().any(|s| s.is_some())
+        let open = [&self.pop, &self.sheet, &self.menu, &self.submenu, &self.note, &self.tip, &self.cargo].into_iter().any(|s| s.is_some())
             || self.bar.iter().any(|b| !matches!(b.1.what, What::Island(_)))
             || !self.leaving.is_empty()
             || !self.fading_drags.is_empty()
@@ -1658,7 +1686,12 @@ impl Overlay {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         };
-        for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.keys, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
+        for s in self
+            .bar
+            .iter_mut()
+            .map(|b| &mut b.1)
+            .chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.submenu, &mut self.note, &mut self.keys, &mut self.tip, &mut self.cargo].into_iter().flatten())
+        {
             soon(s.tick(now));
         }
         soon(self.band.as_ref().and_then(|b| b.tick(now).ok().flatten()));
@@ -1732,7 +1765,6 @@ impl Overlay {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
-        self.set_capture_excluded(false);
         self.liquid = None;
         self.thumbs.clear();
         self.strip = None;

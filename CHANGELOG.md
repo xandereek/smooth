@@ -3,6 +3,20 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.8.1
+
+### New
+
+- **Crystal Liquid Glass**: rebuilt the D3D11 Liquid Glass pipeline with monotonic convex-lens refraction, curved-corner RGB chromatic dispersion, crisp ~2.2 px optical micro-defocus on pills (softening sharp background text while keeping glass clarity), ~5.5 px optical frost on large panels, and opposing-diagonal specular rims.
+- **Screenshot & WGC capture visibility**: Live Liquid Glass now uses `WCA_EXCLUDED_FROM_DDA` instead of `WDA_EXCLUDEFROMCAPTURE`, keeping Smooth visible in `Win+Shift+S`, Snipping Tool, and Windows Graphics Capture (`WGC`) apps. Both **Live windows** and **Wallpaper** modes run the same crystal refraction shader (**Wallpaper** stays visible even in DXGI-only screen shares).
+- **Layered `Win+X` Power submenu & Windows accelerators**: pressing `Win+X` → `U` opens **Shut down or sign out** as a layered submenu beside `Win+X` (`Esc` or `←` closes just the submenu), supporting full Windows shortcuts (`Win+X`, `U`, `U` to shut down; `R` Restart, `S` Sleep, `H` Hibernate, `I` Sign out, `L` Lock, plus standard `Win+X` keys).
+
+### Fixed
+
+- Fixed a double-rim ghost border when popups overlap in Liquid Glass (such as Start → Power menu).
+- Fixed a color-stripe artifact along the top edge of hovered Liquid Glass pills by passing live hover-lift offsets into the shader.
+- Expanded screen-share quiet-mode detection to also recognize borderless Windows Graphics Capture (`graphicsCaptureWithoutBorder`).
+
 ## 0.8.0
 
 ### New

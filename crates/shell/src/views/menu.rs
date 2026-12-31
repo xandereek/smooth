@@ -432,7 +432,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
     let w = v.iter().flatten().map(|i| match i.glyph {
         QUESTION => sh.measure(&i.label, 13.0, 600, None).0 - 28.0,
         NOTE => sh.measure(&i.label, 12.0, 400, None).0 - 28.0,
-        _ => sh.measure(&i.label, 13.0, 400, None).0,
+        _ => sh.measure(&i.label, 13.0, 400, None).0 + if matches!(i.act, Act::Open(What::Menu(_))) { 18.0 } else { 0.0 },
     });
     let cols = columns(m);
     let w = w.fold(if cols > 1 { 0.0 } else { 120.0 }, f32::max).min(if matches!(m, Menu::App(_)) { 400.0 } else { 320.0 });
@@ -478,6 +478,7 @@ fn rows(ui: &mut Ui, mut a: Rect, items: Vec<Option<Item>>, row: f32) {
             ui.text(&i.label, r.inset(11.0, 0.0), 13.0, 600, c.text);
             continue;
         }
+        let sub = matches!(i.act, Act::Open(What::Menu(_)));
         ui.spot(r, &i.label, 11.0, i.act);
         let mut q = r.inset(11.0, 0.0);
         let col = if i.bad { c.bad } else { c.text };
@@ -486,7 +487,49 @@ fn rows(ui: &mut Ui, mut a: Rect, items: Vec<Option<Item>>, row: f32) {
             ui.p.icon(i.glyph, place, 14.0, if i.bad { c.bad } else { c.dim });
         }
         q.cut_left(12.0);
+        if sub {
+            let arrow = q.cut_right(14.0);
+            ui.p.icon(g::RIGHT, arrow, 10.0, c.dim);
+        }
         ui.text(&i.label, q, 13.0, 400, col);
+    }
+}
+
+/// Windows-style single-key accelerators for `Win+X` (`Menu::System`) and its power submenu (`Menu::Power`).
+/// Enables classic sequences such as `Win+X, U, U` (Shut down) and `Win+X, U, R` (Restart).
+pub fn shortcut(menu: &Menu, vk: u16, can_hibernate: bool) -> Option<Act> {
+    let key = u8::try_from(vk).ok()?.to_ascii_uppercase() as char;
+    match menu {
+        Menu::System => match key {
+            'F' => search::tool("Installed apps").map(|t| t.2),
+            'O' => search::tool("Power options").map(|t| t.2),
+            'V' => search::tool("Event Viewer").map(|t| t.2),
+            'Y' => search::tool("About this PC").map(|t| t.2),
+            'M' => search::tool("Device Manager").map(|t| t.2),
+            'W' => search::tool("Network connections").map(|t| t.2),
+            'K' => search::tool("Disk Management").map(|t| t.2),
+            'G' => search::tool("Computer Management").map(|t| t.2),
+            'I' => Some(Act::Terminal(false)),
+            'A' => Some(Act::Terminal(true)),
+            'T' => Some(Act::Url(util::system("taskmgr.exe"))),
+            'N' => Some(Act::Url("ms-settings:".into())),
+            'E' => Some(Act::Url(util::files())),
+            'S' => Some(Act::Open(What::Start)),
+            'R' => Some(Act::RunDialog),
+            'U' => Some(Act::Open(What::Menu(Menu::Power))),
+            'D' => Some(Act::ShowDesktop),
+            _ => None,
+        },
+        Menu::Power => match key {
+            'L' => Some(Act::Session(Session::Lock)),
+            'S' => Some(Act::Session(Session::Sleep)),
+            'H' if can_hibernate => Some(Act::Session(Session::Hibernate)),
+            'I' => Some(Act::Session(Session::SignOut)),
+            'R' => Some(Act::Session(Session::Restart)),
+            'U' => Some(Act::Session(Session::ShutDown)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -506,5 +549,21 @@ mod tests {
         assert_eq!(list(""), (vec!["Like Windows".into()], vec!["Arial".into(), "Consolas".into(), "Georgia".into()]));
         assert_eq!(list("georgia"), (vec!["georgia".into()], vec!["georgia".into(), "Arial".into(), "Consolas".into()]));
         assert_eq!(list("Gone").1.len(), 4, "one that is not there any more can be seen and left");
+    }
+    #[test]
+    fn win_x_and_power_menu_accelerators_match_windows() {
+        assert!(matches!(shortcut(&Menu::System, b'U' as u16, false), Some(Act::Open(What::Menu(Menu::Power)))));
+        assert!(matches!(shortcut(&Menu::System, b'I' as u16, false), Some(Act::Terminal(false))));
+        assert!(matches!(shortcut(&Menu::System, b'A' as u16, false), Some(Act::Terminal(true))));
+        assert!(matches!(shortcut(&Menu::System, b'R' as u16, false), Some(Act::RunDialog)));
+        assert!(matches!(shortcut(&Menu::System, b'D' as u16, false), Some(Act::ShowDesktop)));
+        assert!(matches!(shortcut(&Menu::Power, b'U' as u16, false), Some(Act::Session(Session::ShutDown))));
+        assert!(matches!(shortcut(&Menu::Power, b'R' as u16, false), Some(Act::Session(Session::Restart))));
+        assert!(matches!(shortcut(&Menu::Power, b'S' as u16, false), Some(Act::Session(Session::Sleep))));
+        assert!(matches!(shortcut(&Menu::Power, b'I' as u16, false), Some(Act::Session(Session::SignOut))));
+        assert!(matches!(shortcut(&Menu::Power, b'L' as u16, false), Some(Act::Session(Session::Lock))));
+        assert!(shortcut(&Menu::Power, b'H' as u16, false).is_none());
+        assert!(matches!(shortcut(&Menu::Power, b'H' as u16, true), Some(Act::Session(Session::Hibernate))));
+        assert!(shortcut(&Menu::Bar, b'U' as u16, true).is_none());
     }
 }
