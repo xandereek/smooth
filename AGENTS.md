@@ -91,7 +91,7 @@ Keep these defaults intact unless the repo owner asks to change them:
 | `look.glass` | `Glass::Liquid` | D3D11 Crystal Liquid Glass |
 | `look.liquid_live` | `true` | Live window refraction via `WCA_EXCLUDED_FROM_DDA` |
 | `look.tint` | `0.62` | Balanced dark/light glass tint |
-| `look.shadows` / `look.corners` | `75.0` / `65.0` | Calmer depth and rounded corners |
+| `look.shadows` / `look.corners` | `75.0` / `70.0` | Calmer depth and rounded corners |
 | `bar.left` / `bar.order` / `bar.right` | `[Pill]` / `[Apps]` / `[Status]` | Clean split bar (no CPU meter by default) |
 | `bar.hide` | `Hide::Covered` | Auto-hide when covered by a window |
 | `bar.magnify` / `bar.growth` | `true` / `1.3` | 130% icon magnification |
@@ -99,7 +99,7 @@ Keep these defaults intact unless the repo owner asks to change them:
 | `pill.keys_pill` | `true` | Separate floating media controls pill |
 | `pill.progress` / `pill.player` | `true` / `true` | Song progress bar + standalone player on click |
 | `home.pill_dot` | `false` | Accent dot toggle under Home panel → Pill (off by default) |
-| `alerts.seconds` | `4` | 4 s notification pill duration |
+| `alerts.in_gap` / `alerts.above` / `alerts.seconds` | `true` / `false` / `4` | Gap notifications default, 4 s duration |
 | `switcher.by_click` | `true` | Click-only Alt+Tab (Windows-like) |
 | `feeds.forget_days` | `0` | Memory-only clipboard history |
 

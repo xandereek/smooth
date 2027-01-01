@@ -17,7 +17,6 @@ pub mod widgets;
 use crate::state::*;
 use crate::ui::{Ctx, Ui};
 use smooth_compose::painter::Shared;
-use smooth_core::config::Look;
 
 /// Parts of the state. A view is painted again only when one of its parts changed.
 pub mod topic {
@@ -242,17 +241,16 @@ pub fn above_the_bar(st: &State) -> &'static str {
 }
 /// Corner radius of glass of that size.
 pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
-    // As they are unless somebody wants them rounder or less round. The small ones are round all the way then.
     let round = match what {
         What::Switcher if st.stays => return 0.0,
-        What::Island(_) | What::News | What::MediaKeys | What::Tip(_) | What::Note => 24.0,
+        What::Island(_) | What::News | What::MediaKeys | What::Short => (w.min(h) / 2.0).min(24.0),
         What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) => 18.0,
-        What::Windows(_) | What::Carried(_) => 26.0,
-        What::Short => h / 2.0,
-        What::Quick(_) | What::Home => 40.0,
-        _ => 34.0,
+        What::Carried(_) => 15.0,
+        What::Tip(_) => 11.0,
+        What::Widget(_) | What::Weather | What::Calendar | What::Windows(_) | What::Note => 24.0,
+        _ => 28.0,
     };
-    (round * st.cfg.look.corners / Look::default().corners).min(w.min(h) / 2.0)
+    (round * st.cfg.look.corners / 100.0).min(w.min(h) / 2.0)
 }
 
 pub fn draw(ui: &mut Ui, w: &What) {

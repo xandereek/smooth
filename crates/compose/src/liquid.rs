@@ -156,6 +156,16 @@ pub fn snapshot(r: RECT) -> Option<Vec<u8>> {
         out
     }
 }
+/// Whether any active shape will sample `TexSoft` in `liquid.hlsl` (panels larger than `72 px`, or overlapping stacked glass).
+/// While only resting bar pills are visible, skipping the 4 panel-only blur passes cuts per-frame GPU blur work by ~80%.
+fn needs_soft_blur(shapes: &[LiquidShape], scale: f32) -> bool {
+    let limit = 72.0 * scale.max(0.5);
+    if shapes.iter().any(|s| s.rect.w.min(s.rect.h).max(s.narrow) > limit) {
+        return true;
+    }
+    shapes.iter().enumerate().any(|(i, a)| shapes[i + 1..].iter().any(|b| a.rect.x < b.rect.right() && b.rect.x < a.rect.right() && a.rect.y < b.rect.bottom() && b.rect.y < a.rect.bottom()))
+}
+
 /// How far from the pointer its light goes, at 100 %. The shader knows it too.
 const SHIMMER: f32 = 180.0;
 /// How far a point is from the edge of a shape, on either side.
@@ -458,8 +468,9 @@ struct Canvas {
     /// How much of what is behind it the glass shows, from plain to all, and when that began.
     clear: f32,
     came: Option<Instant>,
-    /// Where the blurred pictures are up to date.
+    /// Where the blurred pictures are up to date, and whether `blur_srv` (soft panel blur) was computed for them.
     blurred: Vec<RECT>,
+    blurred_soft: bool,
     /// Where something is drawn in the buffer that comes next and in the one on the screen. Nobody knows of a new one.
     drawn: [Option<Vec<RECT>>; 2],
     last_shapes: Vec<LiquidShape>,
@@ -560,6 +571,7 @@ impl Canvas {
                 clear: 1.0,
                 came: None,
                 blurred: vec![],
+                blurred_soft: false,
                 drawn: [None, None],
                 last_shapes: vec![],
                 last_params: None,
@@ -582,6 +594,7 @@ impl Canvas {
             Job::Wallpaper(srv) => {
                 (self.sharp_srv, self.has_backdrop, self.desktop) = (srv, true, false);
                 self.blurred.clear();
+                self.blurred_soft = false;
             }
         }
     }
@@ -613,6 +626,7 @@ impl Canvas {
             if let Some(srv) = self.at_once() {
                 (self.sharp_srv, self.has_backdrop, self.pending, self.clear) = (srv, true, false, 1.0);
                 self.blurred.clear();
+                self.blurred_soft = false;
             }
         }
     }
@@ -637,6 +651,7 @@ impl Canvas {
         if let (Ok(()), Some(srv)) = (unsafe { self.engine.device.CreateShaderResourceView(&tex, None, Some(&mut srv)) }, srv) {
             (self.sharp_srv, self.has_backdrop, self.desktop, self.pending) = (srv, true, true, false);
             self.blurred.clear();
+            self.blurred_soft = false;
         }
     }
 
@@ -660,7 +675,7 @@ impl Canvas {
         }
     }
 
-    fn run_blur(&self, places: &[RECT]) -> Result<()> {
+    fn run_blur(&self, places: &[RECT], soft: bool) -> Result<()> {
         unsafe {
             let ctx = &self.engine.ctx;
             let (fw, fh) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
@@ -693,10 +708,12 @@ impl Canvas {
             // (~26 px), where text and stacked modules stand cleanly over whatever is behind.
             let (down, up, half, [a, b, c]) = (&self.engine.ps_down, &self.engine.ps_up, (hw, hh), &self.small);
             pass(&self.sharp_srv, (fw, fh), &self.half_rtv, half, down, 1.0, &parts(half, 24.0))?;
-            pass(&self.half_srv, half, &a.rtv, a.size, down, 1.25, &parts(a.size, 12.0))?;
-            pass(&a.srv, a.size, &b.rtv, b.size, down, 1.35, &parts(b.size, 6.0))?;
-            pass(&b.srv, b.size, &c.rtv, c.size, up, 1.35, &parts(c.size, 8.0))?;
-            pass(&c.srv, c.size, &self.blur_rtv, half, up, 1.25, &parts(half, 16.0))?;
+            if soft {
+                pass(&self.half_srv, half, &a.rtv, a.size, down, 1.25, &parts(a.size, 12.0))?;
+                pass(&a.srv, a.size, &b.rtv, b.size, down, 1.35, &parts(b.size, 6.0))?;
+                pass(&b.srv, b.size, &c.rtv, c.size, up, 1.35, &parts(c.size, 8.0))?;
+                pass(&c.srv, c.size, &self.blur_rtv, half, up, 1.25, &parts(half, 16.0))?;
+            }
             ctx.PSSetShaderResources(0, Some(&[None]));
             Ok(())
         }
@@ -741,7 +758,8 @@ impl Canvas {
         let (look, theming) = self.look_now(&params, now);
         let whole = RECT { left: 0, top: 0, right: self.size.0 as i32, bottom: self.size.1 as i32 };
         let places: Vec<RECT> = shapes.iter().filter_map(|s| meets(&around(s.rect, reach + s.grows), &whole)).collect();
-        let blurred = places.iter().all(|p| self.blurred.iter().any(|b| within(p, b)));
+        let need_soft = needs_soft_blur(shapes, params.scale);
+        let blurred = places.iter().all(|p| self.blurred.iter().any(|b| within(p, b))) && (!need_soft || self.blurred_soft);
         if blurred && !clears && !theming && self.last_shapes == shapes && self.last_params == Some(params) {
             // It may only be about to set out.
             if moves {
@@ -754,10 +772,16 @@ impl Canvas {
         let _alone = Alone::new(&engine.alone);
         // Until all of it has worked, so it is tried again.
         self.last_params = None;
-        if self.has_backdrop && !blurred {
-            self.run_blur(&places)?;
+        if self.has_backdrop {
+            if !blurred {
+                self.run_blur(&places, need_soft)?;
+                self.blurred = places;
+                self.blurred_soft = need_soft;
+            }
+        } else {
+            self.blurred.clear();
+            self.blurred_soft = false;
         }
-        self.blurred = if blurred { std::mem::take(&mut self.blurred) } else { places };
         let parts: Vec<RECT> = shapes.iter().filter_map(|s| meets(&around(s.rect, BEYOND * params.scale + s.grows + 1.0), &whole)).collect();
         let mut arr = [GlassRect::default(); MAX_SHAPES];
         let count = shapes.len().min(MAX_SHAPES);
@@ -904,6 +928,43 @@ mod tests {
             let (glass, _) = seen(true, 128);
             assert!(glass.g > 0.3, "{}x{}: {} of 0.5 is left", r.w, r.h, glass.g);
         }
+    }
+
+    #[test]
+    fn tint_slider_spans_clear_to_nearly_solid() {
+        let (w, h) = (640u32, 480u32);
+        let accent = Color::parse("#2f7cf6").unwrap();
+        for (r, radius) in [(Rect { x: 40.0, y: 200.0, w: 300.0, h: 42.0 }, 14.0), (Rect { x: 40.0, y: 60.0, w: 500.0, h: 360.0 }, 18.0)] {
+            for (dark, bg_grey) in [(true, 220u8), (false, 35u8)] {
+                let sample = |strength| {
+                    let pal = Palette::new(dark, accent, strength);
+                    let px = over(
+                        (w, h),
+                        &[bg_grey, bg_grey, bg_grey, 255].repeat((w * h) as usize),
+                        LiquidShape { rect: r, radius, grows: 0.0, narrow: 0.0, drop: false },
+                        LiquidParams::from_palette(&pal, 1.0, None),
+                    );
+                    let at = ((r.cy() as u32 * w + r.cx() as u32) * 4) as usize;
+                    px[at + 1] as f32 / 255.0
+                };
+                let (clear, mid, solid) = (sample(0.30), sample(0.62), sample(0.95));
+                if dark {
+                    assert!(clear > mid + 0.08 && mid > solid + 0.15 && solid < 0.20, "{}x{} dark: clear={clear:.3} mid={mid:.3} solid={solid:.3}", r.w, r.h);
+                } else {
+                    assert!(clear < mid - 0.08 && mid < solid - 0.15 && solid > 0.80, "{}x{} light: clear={clear:.3} mid={mid:.3} solid={solid:.3}", r.w, r.h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn needs_soft_blur_skips_panel_passes_for_bar_pills_only() {
+        let shape = |x, y, w, h, narrow| LiquidShape { rect: Rect { x, y, w, h }, radius: 14.0, grows: 0.0, narrow, drop: false };
+        let pills = [shape(8.0, 1030.0, 220.0, 42.0, 0.0), shape(700.0, 1030.0, 520.0, 42.0, 0.0), shape(1700.0, 1030.0, 212.0, 42.0, 0.0)];
+        assert!(!needs_soft_blur(&pills, 1.0));
+        assert!(needs_soft_blur(&[shape(40.0, 60.0, 384.0, 420.0, 0.0)], 1.0));
+        assert!(needs_soft_blur(&[shape(8.0, 1030.0, 220.0, 42.0, 384.0)], 1.0), "panel opening from pill");
+        assert!(needs_soft_blur(&[shape(8.0, 1030.0, 220.0, 42.0, 0.0), shape(100.0, 1030.0, 120.0, 42.0, 0.0)], 1.0), "stacked glass");
     }
 
     #[test]

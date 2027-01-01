@@ -931,7 +931,8 @@ mod tests {
                 let (mut ctx, mut st) = screen(w, h);
                 spread(&mut st);
                 (st.cfg.bar.edge, st.rtl) = (edge, rtl);
-                // By default right above the bar at its end, whatever lies on it, and on the edge itself without a bar.
+                // When placed above the bar, it stays at the end regardless of islands, and on the edge itself without a bar.
+                st.cfg.alerts.above = true;
                 let row = islands(&st, &sh, &mut ctx, None);
                 for away in [false, true] {
                     let r = news(&st, ctx, size, &row, None, away);

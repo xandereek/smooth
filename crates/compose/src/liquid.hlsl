@@ -84,6 +84,28 @@ float2 outward(float2 rel, float2 q) {
     return q.x > q.y ? float2(sgn.x, 0.0) : float2(0.0, sgn.y);
 }
 
+// Maps `tint.a` across the full Tint slider (0% = crystal clear, ~50% default = balanced legible glass, 100% = nearly solid).
+float tint_slider(float alpha, float dark) {
+    float a_lo = lerp(0.56, 0.30, dark);
+    return saturate((alpha - a_lo) / max(0.96 - a_lo, 0.01));
+}
+
+float glass_tint(float alpha, float panel_t, float dark) {
+    float s = tint_slider(alpha, dark);
+    float low = lerp(0.03, 0.06, panel_t);
+    float mid = lerp(lerp(0.22, 0.38, panel_t), lerp(0.185, 0.30, panel_t), dark);
+    float high = lerp(0.88, 0.93, panel_t);
+    float mix_v;
+    if (s <= 0.55) {
+        float t = s / 0.55;
+        mix_v = lerp(low, mid, 0.65 * t + 0.35 * t * t);
+    } else {
+        float u = (s - 0.55) / 0.45;
+        mix_v = lerp(mid, high, 0.45 * u + 0.55 * u * u);
+    }
+    return mix_v * saturate(alpha * 10.0);
+}
+
 float4 ps_liquid(VsOut i) : SV_Target {
     float2 p = i.pos.xy;
     int count = (int)params.w;
@@ -212,16 +234,18 @@ float4 ps_liquid(VsOut i) : SV_Target {
             float ulum = dot(soft_under, luma_w);
             float usat = lerp(lerp(1.30, 1.22, under_pt), lerp(1.42, 1.28, under_pt), dark);
             soft_under = saturate(lerp(float3(ulum, ulum, ulum), soft_under, usat) * lerp(1.03, 1.10, dark));
-            float ubg_lum = dot(soft_under, luma_w);
-            float ucap = lerp(0.54, 0.48, under_pt);
-            float3 udark_bg = soft_under * (ubg_lum / pow(1.0 + pow(ubg_lum / ucap, 3.0), 1.0 / 3.0)) / max(ubg_lum, 1e-4);
-            float ufloor_l = lerp(0.68, 0.72, under_pt);
-            float3 ulight_bg = ubg_lum < ufloor_l ? saturate(soft_under + (ufloor_l - ubg_lum) * 0.8) : soft_under;
-            float3 ubg = lerp(ulight_bg, udark_bg, dark);
             float uv_frac = saturate((p.y - under_rect.y) / max(under_rect.w, 1.0));
             float4 utint = lerp(tint_top, tint_bot, uv_frac);
-            float utint_scale = lerp(lerp(0.28, 0.48, under_pt), lerp(0.28, 0.45, under_pt), dark);
-            float3 base_glass = lerp(ubg, utint.rgb, saturate(utint.a * utint_scale));
+            float uslider = tint_slider(utint.a, dark);
+            float uclear = saturate((0.55 - uslider) / 0.55) * saturate(utint.a * 10.0);
+            float ubg_lum = dot(soft_under, luma_w);
+            float ucap = lerp(lerp(0.54, 0.48, under_pt), lerp(0.76, 0.68, under_pt), uclear);
+            float3 udark_bg = soft_under * (ubg_lum / pow(1.0 + pow(ubg_lum / ucap, 3.0), 1.0 / 3.0)) / max(ubg_lum, 1e-4);
+            float ufloor_l = lerp(lerp(0.68, 0.72, under_pt), lerp(0.50, 0.56, under_pt), uclear);
+            float3 ulight_bg = ubg_lum < ufloor_l ? saturate(soft_under + (ufloor_l - ubg_lum) * 0.8) : soft_under;
+            float3 ubg = lerp(ulight_bg, udark_bg, dark);
+            float utint_mix = glass_tint(utint.a, under_pt, dark);
+            float3 base_glass = lerp(ubg, utint.rgb, utint_mix);
             // Upper glass layer sits elevated above `base_glass` with extra frost cushion.
             float3 lift = lerp(float3(0.96, 0.96, 0.98), float3(0.22, 0.22, 0.25), dark);
             bg = saturate(lerp(base_glass, lift, 0.22) * (1.0 + profile * 0.08));
@@ -261,20 +285,24 @@ float4 ps_liquid(VsOut i) : SV_Target {
             bg = saturate(bg * (1.0 + profile * lerp(0.12, 0.03, panel_t)));
         }
 
-        // Whatever is behind it, text stays at a contrast of 4.5 to 1: white on it in the dark theme, black in the light one.
+        // Whatever is behind it, text stays at a contrast of 4.5 to 1 at the default tint: white on it in dark mode, black in light.
+        // Lowering Tint below default relaxes the luminance cap/floor so the glass can go crystal clear.
+        float slider = tint_slider(tint.a, dark);
+        float clear_boost = saturate((0.55 - slider) / 0.55) * saturate(tint.a * 10.0);
         float bg_lum = dot(bg, luma_w);
-        float cap = lerp(0.54, 0.48, panel_t);
+        float cap = lerp(lerp(0.54, 0.48, panel_t), lerp(0.76, 0.68, panel_t), clear_boost);
         float soft_lum = bg_lum / pow(1.0 + pow(bg_lum / cap, 3.0), 1.0 / 3.0);
         float3 dark_bg = bg * (soft_lum / max(bg_lum, 1e-4));
-        float floor_l = lerp(0.68, 0.72, panel_t);
+        float floor_l = lerp(lerp(0.68, 0.72, panel_t), lerp(0.50, 0.56, panel_t), clear_boost);
         float3 light_bg = bg_lum < floor_l ? saturate(bg + (floor_l - bg_lum) * 0.8) : bg;
         bg = lerp(light_bg, dark_bg, dark);
 
-        // Sheer glass tint driven smoothly by the user's Tint slider.
-        float tint_scale = lerp(lerp(0.28, 0.48, panel_t), lerp(0.28, 0.45, panel_t), dark);
-        float tint_mix = saturate(tint.a * tint_scale) * (1.0 - profile * lerp(0.35, 0.08, panel_t));
+        // Full-range glass tint driven smoothly by the user's Tint slider.
+        float solid_t = saturate((slider - 0.55) / 0.45);
+        float lip_clear = profile * lerp(0.35, 0.08, panel_t) * (1.0 - 0.85 * solid_t);
+        float tint_mix = glass_tint(tint.a, panel_t, dark) * (1.0 - lip_clear);
         if (under >= 0) {
-            tint_mix = saturate(tint_mix + 0.16);
+            tint_mix = saturate(tint_mix + 0.16 * (1.0 - 0.7 * solid_t));
         }
         col = lerp(tint.rgb, lerp(bg, tint.rgb, tint_mix), hit_has_bg);
     }

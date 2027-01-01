@@ -1373,7 +1373,7 @@ impl Default for Look {
             glass_saving: true,
             tint: 0.62,
             shadows: 75.0,
-            corners: 65.0,
+            corners: 70.0,
             border: Border::Normal,
             accent: String::new(),
             font: String::new(),
@@ -1568,7 +1568,7 @@ impl Default for Alerts {
             quiet_shared: true,
             in_pill: true,
             in_gap: true,
-            above: true,
+            above: false,
             card: Corner::Off,
             short: ShortAt::Bottom,
             only_ours: true,
@@ -2197,16 +2197,17 @@ mod tests {
         assert!(!Config::parse("[alerts]\nin_pill = false").hides_banners(), "then those of Windows are all there is");
     }
     #[test]
-    fn new_ones_are_above_the_bar_unless_somebody_chose_a_place() {
+    fn new_ones_are_in_the_gap_unless_somebody_chose_a_place() {
         let places = |s: &str| Some(Config::parse(s).alerts).map(|a| (a.in_pill, a.in_gap, a.corner())).unwrap();
-        assert_eq!(places(""), (true, true, Corner::Bar));
-        assert_eq!(places("[alerts]\nin_pill = true\ncard = \"off\""), (true, true, Corner::Bar), "the default up to 0.8.1");
-        assert_eq!(places("[alerts]\nin_gap = true\ncard = \"off\""), (true, true, Corner::Bar), "and the one after that");
+        assert_eq!(places(""), (true, true, Corner::Off), "the gap by default");
+        assert_eq!(places("[alerts]\nin_pill = true\ncard = \"off\""), (true, true, Corner::Off));
+        assert_eq!(places("[alerts]\nin_gap = true\ncard = \"off\""), (true, true, Corner::Off));
+        assert_eq!(places("[alerts]\nabove = true"), (true, true, Corner::Bar), "above the bar");
         assert_eq!(places("[alerts]\nabove = false"), (true, true, Corner::Off), "the gap");
         assert_eq!(places("[alerts]\nin_gap = false"), (true, false, Corner::Off), "the pill");
         assert_eq!(places("[alerts]\ncard = \"bar\"").2, Corner::Bar, "nobody writes that, and it does no harm");
         assert_eq!(places("[alerts]\nin_pill = true\ncard = \"top-right\""), (true, true, Corner::TopRight), "a corner was chosen");
-        assert_eq!(places("[alerts]\nin_pill = false"), (false, true, Corner::Bar));
+        assert_eq!(places("[alerts]\nin_pill = false"), (false, true, Corner::Off));
         let pill = Config::parse("[alerts]\nin_gap = false");
         assert_eq!(pill.alerts.short, ShortAt::Bottom);
         assert_eq!(Config::parse("[alerts]\nshort = \"news\"").alerts.short, ShortAt::News);

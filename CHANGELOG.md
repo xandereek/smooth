@@ -3,7 +3,7 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
-## 0.8.3
+## 0.9.0
 
 ### New
 
@@ -92,6 +92,11 @@ those who use Smooth: what they will notice, in plain words.
 - Panels are painted much faster, so clicks show sooner.
 - Copied pictures are wiped from the disk even if another program still has one of them open, and right after Smooth crashes or is ended in Task Manager.
 - What a program marks as not to be sent to other devices is no longer kept in the clipboard list. Damaged pictures from other programs are left out.
+- **Full-range Liquid Glass Tint slider**: spans smoothly from crystal-clear (`0%`) through the balanced default (`~50%`) to nearly solid tinted glass (`100%`) across both pills and panels.
+- **Calmer default corner rounding (`70%`)** with full `0%–100%` range up to full capsules, and **Gap** as the default notification/screenshot placement.
+- **Snappier right-click menu hover** (2× faster glide spring and shorter separator grace window) while keeping smooth hover glides across every surface.
+- **Faster idle Liquid Glass**: skips panel-only blur passes when only bar pills are visible (~80% fewer GPU blur passes behind the bar).
+- Fixed Start menu icons floating above the window when scrolling immediately after opening Start.
 
 ## 0.8.2
 

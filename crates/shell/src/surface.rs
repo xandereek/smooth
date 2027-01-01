@@ -114,6 +114,26 @@ pub enum Place {
     Day(usize),
 }
 
+/// Compact context-menu rows are closely stacked (`32 px`), so their hover plate glides on a snappier spring
+/// to stay smooth without lagging behind fast pointer movement.
+fn hover_spring(motion: Motion, w: &What) -> Option<Spring> {
+    let s = motion.hover()?;
+    if matches!(w, What::Menu(_)) {
+        Some(Spring::new(s.omega * 2.0, 1.0))
+    } else {
+        Some(s)
+    }
+}
+
+/// How long to wait before clearing a highlight while passing over a separator or bare-glass gap.
+pub fn hover_wait_ms(w: &What) -> u64 {
+    if matches!(w, What::Menu(_)) {
+        45
+    } else {
+        120
+    }
+}
+
 /// Whether a pointer that comes from the place `lit` may only be on its way to another one like it. It is then on what lies
 /// around both, or on nothing.
 fn only_passing(lit: Option<Rect>, next: Option<Rect>) -> bool {
@@ -1750,7 +1770,8 @@ impl Page {
         self.lit = p;
         let k = cx.scale;
         let glow = p.and_then(|p| self.spot(p).filter(|s| !self.swells(cx, s)).and_then(|s| Some((p, s.r, s.glow?))));
-        let time = cx.motion.content_in().mul_f32(0.35);
+        let spring = hover_spring(cx.motion, w);
+        let time = cx.motion.content_in().mul_f32(if matches!(w, What::Menu(_)) { 0.22 } else { 0.35 });
         match glow {
             Some((Place::Chrome(_), r, q)) => {
                 if self.hover.is_none() {
@@ -1760,12 +1781,12 @@ impl Page {
                 }
                 let f = self.hover.as_ref().unwrap();
                 let r = px(r, k);
-                f.go(r, q * k, cx.motion.hover(), time)?;
+                f.go(r, q * k, spring, time)?;
             }
             Some((p, r, q)) => {
                 if let Some(b) = self.part(p) {
                     let r = px(r, k);
-                    b.hover.go(r, q * k, cx.motion.hover(), time)?;
+                    b.hover.go(r, q * k, spring, time)?;
                 }
             }
             None => {}
@@ -1839,6 +1860,9 @@ impl Page {
                 self.focus.as_ref().unwrap().go(px(r, k), q * k, None, Duration::ZERO)
             }
             Place::Body(_) | Place::Day(_) => {
+                if matches!(p, Place::Body(_)) {
+                    self.settle_flock(cx, w)?;
+                }
                 let Some(b) = (if matches!(p, Place::Day(_)) { &mut self.day } else { &mut self.body }) else { return Ok(()) };
                 if b.focus.is_none() {
                     let f = make(b.area.w * k, b.total * k)?;
@@ -1851,15 +1875,30 @@ impl Page {
         }
     }
 
+    /// Anything still flying into the list lands before scrolling: `glass.flock` is unclipped and moves with `scroller`,
+    /// so scrolling while app icons are still in flight would carry them out above the panel.
+    fn settle_flock(&mut self, cx: &Cx, w: &What) -> Result<()> {
+        if !self.flock.is_empty() {
+            self.land(cx, w, None)?;
+        }
+        Ok(())
+    }
+
     /// Bring what is selected in the scrolled part into view.
     pub fn reveal(&mut self, cx: &Cx, w: &What) -> Result<()> {
-        match self.body.as_mut().and_then(|b| Some((b.out.ring?.0, b))) {
-            Some((r, b)) => b.show(cx, w, r),
+        let Some(r) = self.body.as_ref().and_then(|b| b.out.ring.map(|(r, _)| r)) else { return Ok(()) };
+        self.settle_flock(cx, w)?;
+        match &mut self.body {
+            Some(b) => b.show(cx, w, r),
             None => Ok(()),
         }
     }
     /// Scroll to a height in the list. Returns the first app from there on.
     pub fn jump(&mut self, cx: &Cx, w: &What, y: f32) -> Result<Option<Place>> {
+        if self.body.is_none() {
+            return Ok(None);
+        }
+        self.settle_flock(cx, w)?;
         let Some(b) = &mut self.body else { return Ok(None) };
         b.go(cx, w, y, cx.motion.follow().map(|s| Spring::new(s.omega, 1.0)))?;
         Ok(b.out.spots.iter().position(|s| s.r.y >= y && matches!(s.act, Act::Launch(_) | Act::AppFolder(_))).map(Place::Body))
@@ -1876,6 +1915,15 @@ impl Page {
     pub fn scroll(&mut self, cx: &Cx, w: &What, at: Option<(f32, f32)>, turn: crate::win::Wheel) -> Result<bool> {
         // A touchpad brings its own momentum. A slower spring on top would let the list trail behind the fingers.
         let spring = if turn.fine { cx.motion.glide() } else { cx.motion.wheel() };
+        let on_day = self.day.as_ref().is_some_and(|b| b.limit() > 0.0 && at.is_some_and(|(x, y)| b.area.contains(x, y)));
+        if !on_day {
+            if let Some(b) = self.body.as_ref().filter(|b| b.limit() > 0.0) {
+                let next = (b.scroll + turn.distance(crate::win::wheel_lines(), b.area.h)).clamp(0.0, b.limit());
+                if next != b.scroll {
+                    self.settle_flock(cx, w)?;
+                }
+            }
+        }
         match self.list(at) {
             Some(b) => b.go(cx, w, b.scroll + turn.distance(crate::win::wheel_lines(), b.area.h), spring).map(|_| true),
             None => Ok(false),
@@ -1887,6 +1935,10 @@ impl Page {
     }
     /// The same with a finger that came down at `at`.
     pub fn finger(&mut self, cx: &Cx, w: &What, at: Option<(f32, f32)>, does: Pull) -> Result<bool> {
+        let on_day = self.day.as_ref().is_some_and(|b| b.limit() > 0.0 && at.is_some_and(|(x, y)| b.area.contains(x, y)));
+        if !on_day && !matches!(does, Pull::Stop) && self.body.as_ref().is_some_and(|b| b.limit() > 0.0) {
+            self.settle_flock(cx, w)?;
+        }
         match (self.list(at), does) {
             (None, _) => Ok(false),
             (Some(b), Pull::Stop) => b.stop(cx, w),
@@ -1910,6 +1962,10 @@ impl Page {
     }
     /// Scroll until the mark is at `top`.
     pub fn drag(&mut self, cx: &Cx, w: &What, top: f32) -> Result<()> {
+        if self.body.is_none() {
+            return Ok(());
+        }
+        self.settle_flock(cx, w)?;
         let Some(b) = &mut self.body else { return Ok(()) };
         let room = (b.area.h - b.marked().1).max(1.0);
         b.go(cx, w, (top - b.area.y) / room * b.limit(), None)
@@ -2352,6 +2408,16 @@ mod tests {
         assert!(only_passing(Some(prev), None), "between keys on bare glass");
         assert!(!only_passing(Some(prev), Some(prev)) && !only_passing(None, None));
         assert!(!only_passing(Some(prev), Some(rect(160.0, 0.0, 90.0, 42.0))), "another place that only touches it");
+    }
+    #[test]
+    fn context_menus_glide_on_a_snappier_spring() {
+        use crate::state::{Menu, Page as SettingsPage};
+        let m = Motion::default();
+        let regular = hover_spring(m, &What::Settings(SettingsPage::Look)).unwrap();
+        let menu = hover_spring(m, &What::Menu(Menu::Bar)).unwrap();
+        assert!(menu.omega > regular.omega * 1.5 && menu.zeta == 1.0);
+        assert_eq!(hover_spring(m, &What::Switcher), Some(regular));
+        assert!(hover_wait_ms(&What::Menu(Menu::Bar)) < hover_wait_ms(&What::Island(smooth_core::config::Island::Pill)));
     }
     #[test]
     fn a_list_parts_where_rows_come_and_go() {

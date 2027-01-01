@@ -662,10 +662,13 @@ impl App {
 
     /// Light up where the pointer is. From one key to the next the light glides, and what is around them stays dark.
     fn light(&mut self, n: usize, slot: Slot, place: Option<Place>) {
-        if !self.screens[n].surface(slot).is_some_and(|s| s.page.lights_later(place)) {
+        let wait = self.screens[n].surface(slot).filter(|s| s.page.lights_later(place)).map(|s| crate::surface::hover_wait_ms(&s.what));
+        if let Some(ms) = wait {
+            if !self.waiting(Tick::Light) {
+                self.after(Tick::Light, ms);
+            }
+        } else {
             self.light_now();
-        } else if !self.waiting(Tick::Light) {
-            self.after(Tick::Light, 120);
         }
     }
     pub fn light_now(&mut self) {

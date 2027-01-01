@@ -1959,6 +1959,8 @@ pub mod tests {
         st.volume_until = Some(Instant::now() + Duration::from_secs(60));
         let volume = || Some(Pill::Volume);
         st.cfg.alerts.short = ShortAt::News;
+        assert_eq!((st.alone(), st.news(1)), (None, volume()), "in the gap, with the notifications");
+        st.cfg.alerts.above = true;
         assert_eq!((st.alone(), st.news(1)), (volume(), None), "above the bar, with the notifications");
         st.cfg.alerts.above = false;
         let mut on = |short, in_gap, card| {
@@ -1986,9 +1988,10 @@ pub mod tests {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         let note = os::notify::Note { id: 1, app: "a".into(), aumid: String::new(), title: "b".into(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
         st.toast = Some(Toast { note, until: Instant::now() + Duration::from_secs(60), to: To::Sender });
+        assert!(st.news(1) == Some(Pill::Toast) && st.pill(1) == Pill::Idle && st.card(1).is_none());
+        st.cfg.alerts.above = true;
         assert!(st.card(1) == Some(Corner::Bar) && st.news(1).is_none() && st.pill(1) == Pill::Idle);
         st.cfg.alerts.above = false;
-        assert!(st.news(1) == Some(Pill::Toast) && st.pill(1) == Pill::Idle && st.card(1).is_none());
         // In somebody's hand it is on glass of its own there, and the pill never had a place for it.
         st.pulled = Some((1, 300.0));
         assert_eq!((st.news(1), st.news(2), st.card(1), st.kept(1)), (None, Some(Pill::Toast), Some(Corner::Off), None));
