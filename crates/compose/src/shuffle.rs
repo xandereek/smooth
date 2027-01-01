@@ -34,6 +34,8 @@ pub struct Path {
     pub by: f32,
     /// It is there already, and only comes in from there.
     pub comes: bool,
+    /// The chosen window stays in place (e.g. a game already visible in the background) while what covers it recedes cleanly.
+    pub reveal: bool,
     /// How far the others give way, in pixels.
     pub give: f32,
     /// Of the screen.
@@ -85,6 +87,15 @@ const SETTLED: f32 = 0.0006;
 /// The spring is aimed a little beyond the place where nothing lies on it any more, or the last bit would take too long.
 const OUT: f32 = 0.93;
 
+/// How close to rest a sliding covering window is when it has cleared the screen edge.
+const SLIDE_SETTLED: f32 = 0.002;
+
+/// Progress 0 -> 1 along a critically damped spring with immediate kick, matching `Shuffle`'s card-slide feel.
+fn slide_out(s: Spring, t: f32) -> (f32, f32) {
+    let (x, v) = s.sample(0.0, s.omega * Motion::KICK, 1.0, t);
+    (x.clamp(0.0, 1.0), v)
+}
+
 pub struct Shuffle {
     /// The window it is on.
     pub win: isize,
@@ -98,6 +109,38 @@ impl Shuffle {
     pub fn new(win: isize, (desktop, screen): (&[isize], Rect), cards: &[Card], path: Path) -> Option<Shuffle> {
         let tree = Tree::new(HWND(win as _))?;
         let (a, b) = path.springs;
+        if path.reveal {
+            let first = cards.iter().position(|c| c.role == Role::Chosen)?;
+            let chosen_at = cards[first].at;
+            let covering: Vec<&Card> = cards[..first].iter().rev().filter(|c| c.role == Role::Above && lies_in(c.at, chosen_at)).collect();
+            if covering.is_empty() {
+                return None;
+            }
+            let ease_spring = Spring::new(b.omega, 1.0);
+            let end = ease_spring.settle(SLIDE_SETTLED);
+            let mut s = Shuffle { win, tree, pics: vec![], until: Instant::now(), leaves: true };
+            let ease = |t: f32| slide_out(ease_spring, t);
+            let pad = SHADE * path.scale;
+            for c in covering {
+                // Keep the live game untouched underneath; slide covering window(s) off the side on the same card-shuffle spring.
+                let (left, right) = (-c.at.right() - pad, screen.w - c.at.x + pad);
+                let by = if (left.abs() - right.abs()).abs() > screen.w * 0.1 {
+                    if left.abs() < right.abs() {
+                        left
+                    } else {
+                        right
+                    }
+                } else if path.by > 0.0 {
+                    left
+                } else {
+                    right
+                };
+                s.lay_slide(c, end, by, -SINK, &ease)?;
+            }
+            unsafe { s.tree.dev.Commit() }.ok()?;
+            s.until = Instant::now() + Duration::from_secs_f32(end);
+            return Some(s);
+        }
         let turn = if path.comes { 0.0 } else { turning(a) };
         let end = turn + b.settle(SETTLED);
         let mut s = Shuffle { win, tree, pics: vec![], until: Instant::now(), leaves: false };
@@ -172,6 +215,34 @@ impl Shuffle {
         };
         go().ok()
     }
+    /// Slide a covering window smoothly off to the side over the stationary live window underneath.
+    fn lay_slide(&mut self, c: &Card, end: f32, by: f32, more: f32, way: &dyn Fn(f32) -> (f32, f32)) -> Option<()> {
+        let (v, id) = picture(&self.tree, HWND(self.win as _), HWND(c.source as _), (c.at.w, c.at.h), None)?;
+        self.pics.push(id);
+        let page = place(&self.tree, &v, c.at, c.round).ok()?;
+        let t = &self.tree;
+        let go = || -> Result<()> {
+            unsafe {
+                let run = |start: f32, delta: f32| {
+                    traced(t, end, start + delta, |at| {
+                        let (x, v) = way(at);
+                        (start + delta * x, delta * v)
+                    })
+                };
+                let (large, there) = (t.dev.CreateScaleTransform()?, t.dev.CreateTranslateTransform()?);
+                large.SetCenterX2(c.at.w / 2.0)?;
+                large.SetCenterY2(c.at.h / 2.0)?;
+                let size = run(1.0, more)?;
+                large.SetScaleX(&size)?;
+                large.SetScaleY(&size)?;
+                there.SetOffsetX(&run(c.at.x, by)?)?;
+                there.SetOffsetY2(c.at.y)?;
+                page.SetTransform(&t.dev.CreateTransformGroup(&[Some(large.cast()?), Some(there.cast()?)])?)?;
+                Ok(())
+            }
+        };
+        go().ok()
+    }
     /// Wait until it can be seen, if its window is.
     pub fn there(&self) {
         unsafe {
@@ -221,5 +292,15 @@ mod tests {
         assert!(swing(springs, turn, 0.4).0.abs() < 0.05);
         let end = turn + springs.1.settle(SETTLED);
         assert!(swing(springs, turn, end).0.abs() < 0.002 && end < 0.33, "nobody waits for it: {end}");
+    }
+
+    #[test]
+    fn slide_out_starts_at_zero_and_clears_the_screen_quickly() {
+        let (_, b) = Motion::default().shuffle().unwrap();
+        let s = Spring::new(b.omega, 1.0);
+        let end = s.settle(SLIDE_SETTLED);
+        assert_eq!(slide_out(s, 0.0).0, 0.0);
+        assert!(slide_out(s, end * 0.35).0 > 0.45);
+        assert!(slide_out(s, end).0 > 0.99 && end < 0.25);
     }
 }

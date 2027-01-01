@@ -2916,8 +2916,8 @@ impl App {
             }
         }
         let front_is_game = !covered.is_empty() && {
-            let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
-            let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
+            let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.as_str()).unwrap_or_default();
+            let known = is_game_exe(exe, &self.st.cfg.games.exes);
             let large = || wins::fullscreen(front).is_some() || scaled.contains(&wins::monitor_of(front));
             self.xbox || known && large() || wins::game_running()
         };
@@ -3355,11 +3355,13 @@ impl App {
         self.leave_to_game();
     }
     /// Give a window the front and the keyboard. One that is covered is seen coming out from under the others.
+    /// Games and fullscreen windows stay stationary underneath while covering windows smoothly recede away.
     pub fn come_forward(&mut self, h: isize) {
         let on = wins::monitor_of(h);
+        let reveal = wins::fullscreen(h).is_some() || self.st.wins.iter().find(|w| w.hwnd == h).is_some_and(|w| is_game_exe(&w.exe, &self.st.cfg.games.exes));
         if !self.game && wins::fullscreen(wins::foreground()).is_none() && !wins::minimized(h) {
             if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == on) {
-                s.shuffle(&self.st, self.motion, h);
+                s.shuffle(&self.st, self.motion, h, reveal);
             }
         }
         wins::activate(h);
@@ -4275,6 +4277,12 @@ impl App {
     }
 }
 
+/// Whether `exe` belongs to a known game (Steam library, user game list, or Windows GameConfigStore).
+fn is_game_exe(exe: &str, extra: &[String]) -> bool {
+    let exe = exe.to_lowercase();
+    !exe.is_empty() && (exe.contains("\\steamapps\\common\\") || extra.iter().any(|e| !e.is_empty() && exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe))
+}
+
 /// Whether Smooth should step aside for a game.
 /// While already stepped aside, keep hands off as long as a native Windows shell overlay (Start
 /// menu, Search, Task View) holds foreground focus so a second `Win` press closes the native menu
@@ -4368,6 +4376,14 @@ mod tests {
         // Disabling the setting exits game mode immediately even while native Start is open.
         assert!(!step_aside_game(false, true, true, true, false));
         assert!(!step_aside_game(false, true, true, false, true));
+    }
+    #[test]
+    fn game_exe_detection_matches_steam_and_user_list_but_not_regular_apps() {
+        let extra = vec!["".into(), "MyGame.exe".into()];
+        assert!(is_game_exe(r"C:\Program Files (x86)\Steam\steamapps\common\Hades\Hades.exe", &extra));
+        assert!(is_game_exe(r"D:\Games\MyGame.EXE", &extra));
+        assert!(!is_game_exe(r"C:\Users\Admin\AppData\Local\Discord\Discord.exe", &extra));
+        assert!(!is_game_exe("", &extra));
     }
     #[test]
     fn a_game_has_only_the_screens_it_covers() {

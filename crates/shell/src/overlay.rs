@@ -1706,7 +1706,8 @@ impl Overlay {
     }
     /// Let a covered window come out from under the others and over them, before it really gets in front of them: from then on
     /// only their pictures are to be seen for a while. `h` is to be brought forward right after this.
-    pub fn shuffle(&mut self, st: &State, motion: Motion, h: isize) {
+    /// When `reveal` is true (games / fullscreen windows), `h` stays untouched in place while the covering windows smoothly recede.
+    pub fn shuffle(&mut self, st: &State, motion: Motion, h: isize, reveal: bool) {
         // Whoever goes on while it still moves is in a hurry: then it goes faster, but it is never left out.
         let pace = if self.shuffle.is_some() { HURRIED } else { 1.0 };
         self.end_shuffle();
@@ -1735,7 +1736,7 @@ impl Overlay {
         let (x, y) = smooth_platform::util::desktop_corner();
         let part = screen.offset((m.x - x) as f32, (m.y - y) as f32);
         let Ok(win) = win::stage(self.show, m.x, m.y, m.w, m.h) else { return };
-        let path = Path { by, comes, give: 22.0 * k, scale: k, springs };
+        let path = Path { by, comes, reveal, give: 22.0 * k, scale: k, springs };
         match Shuffle::new(win, (&wins::desktop(), part), &cards, path) {
             Some(s) => {
                 win::visible(win, true);
