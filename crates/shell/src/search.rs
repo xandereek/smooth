@@ -149,19 +149,19 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             quickadd::Sum::Day(d) => (smooth_core::i18n::capital(&st.long_date(d)), d.key(), d.key()),
             quickadd::Sum::Days(n) => (smooth_core::i18n::plural(n, "day", "days"), q.to_string(), n.to_string()),
         };
-        v.push(hit(&title, &sub, IconRef::Glyph(g::CALENDAR), tr("Result"), Act::Copy(copy), 1000));
+        v.push(hit(&title, &sub, IconRef::Glyph(g::CALENDAR), tr("Result"), Act::Copy(copy), 10_500));
     } else if let Some(c) = convert::eval(q, comma) {
-        v.push(hit(&c.display, &c.detail, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(c.copy), 1000));
+        v.push(hit(&c.display, &c.detail, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(c.copy), 10_500));
     } else if let Some(x) = calc::eval(q, comma, smooth_platform::util::thousand_points()) {
         let s = calc::show(x, comma);
-        v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
+        v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 10_500));
     }
     let words: Vec<&str> = q.split_whitespace().collect();
     if let Some(s) = quickadd::timer(q) {
-        v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::i18n::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
+        v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::i18n::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 10_400));
     }
     if let Some(todo_text) = q.get(..5).filter(|p| p.eq_ignore_ascii_case("todo ")).map(|_| q[5..].trim()).filter(|t| !t.is_empty()) {
-        v.push(hit(&format!("Add to-do: {todo_text}"), "Home panel", IconRef::Glyph(g::TODO), tr("Command"), Act::AddTodo(todo_text.into()), 985));
+        v.push(hit(&format!("Add to-do: {todo_text}"), "Home panel", IconRef::Glyph(g::TODO), tr("Command"), Act::AddTodo(todo_text.into()), 10_350));
     }
     let kill_prefix =
         q.get(..5).filter(|p| p.eq_ignore_ascii_case("kill ")).map(|_| (true, q[5..].trim())).or_else(|| q.get(..6).filter(|p| p.eq_ignore_ascii_case("close ")).map(|_| (false, q[6..].trim())));
@@ -170,9 +170,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             let name = st.app_name(&task.id);
             if let Some(s) = search::score(target, &name) {
                 let mut h = if force {
-                    hit(&format!("End {name}"), "Force end app windows", IconRef::App(task.id.clone()), tr("Command"), Act::EndTask(task.id.clone()), 970 + s / 20)
+                    hit(&format!("End {name}"), "Force end app windows", IconRef::App(task.id.clone()), tr("Command"), Act::EndTask(task.id.clone()), 10_300 + s / 20)
                 } else {
-                    hit(&format!("Close {name}"), "Close all windows", IconRef::App(task.id.clone()), tr("Command"), Act::CloseApp(task.id.clone()), 970 + s / 20)
+                    hit(&format!("Close {name}"), "Close all windows", IconRef::App(task.id.clone()), tr("Command"), Act::CloseApp(task.id.clone()), 10_300 + s / 20)
                 };
                 h.more = if force { vec![(g::CLOSE, "Close gracefully", Act::CloseApp(task.id.clone()))] } else { vec![(g::CLOSE, "Force end task", Act::EndTask(task.id.clone()))] };
                 v.push(h);
@@ -180,12 +180,12 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         }
     }
     if let Some((label, url)) = search::user_shortcut(&st.cfg.search.aliases, q) {
-        v.push(hit(&label, &url, IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url.clone()), 960));
+        v.push(hit(&label, &url, IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url.clone()), 10_200));
     } else if let Some(web_q) = q.strip_prefix('?').map(str::trim).filter(|s| !s.is_empty()) {
         let (name, url) = st.cfg.search.web(web_q);
-        v.push(hit(&pair(name, web_q), &tr("Search with {}").replace("{}", name), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 960));
+        v.push(hit(&pair(name, web_q), &tr("Search with {}").replace("{}", name), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 10_200));
     } else if let Some((name, url)) = search::shortcut(q) {
-        v.push(hit(&pair(name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
+        v.push(hit(&pair(name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 10_100));
     }
     let other = search::other_layout(q);
     // Typed in the other layout by mistake. What was typed right comes first.
@@ -548,6 +548,22 @@ mod tests {
         assert!(all.len() > 300);
         let missing: Vec<_> = all.iter().filter(|t| !smooth_core::i18n::known(t)).collect();
         assert!(missing.is_empty(), "{missing:?}");
+    }
+    #[test]
+    fn explicit_web_keywords_always_rank_first_over_multiword_app_matches() {
+        let mut st = state();
+        st.apps.push(App { id: "chrome".into(), name: "Google Chrome".into(), ..Default::default() });
+        st.apps.push(App { id: "ghub".into(), name: "Logitech G HUB".into(), ..Default::default() });
+        st.tasks.push(smooth_core::tasks::Task { id: "chrome".into(), windows: vec![1], pinned: true });
+        st.tasks.push(smooth_core::tasks::Task { id: "ghub".into(), windows: vec![2], pinned: true });
+        let r = results(&st, "g chrome");
+        assert_eq!(r[0].title, "Google: chrome");
+        assert_eq!(r[1].title, "Google Chrome");
+        let r = results(&st, "g hub");
+        assert_eq!(r[0].title, "Google: hub");
+        assert_eq!(r[1].title, "Logitech G HUB");
+        assert_eq!(results(&st, "google chrome")[0].title, "Google: chrome");
+        assert_eq!(results(&st, "? chrome")[0].title, "Google: chrome");
     }
     #[test]
     fn the_web_is_always_an_option() {
