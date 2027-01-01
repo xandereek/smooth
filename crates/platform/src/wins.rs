@@ -1001,6 +1001,8 @@ pub fn let_banner() -> bool {
 pub static FOLLOW: AtomicBool = AtomicBool::new(false);
 /// While a window is dragged it moves with every step of the mouse; this often is enough.
 const MOVES: Duration = Duration::from_millis(50);
+/// Switching desktops cloaks and uncloaks dozens of windows within a few milliseconds; one notice per burst is enough.
+const LISTS: Duration = Duration::from_millis(25);
 
 thread_local! {
     static POST: RefCell<Option<Post<Change>>> = const { RefCell::new(None) };
@@ -1009,6 +1011,7 @@ thread_local! {
     static BANNERS: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
     static MOVED: Cell<Option<Instant>> = const { Cell::new(None) };
     static SHOWN: Cell<Option<Instant>> = const { Cell::new(None) };
+    static LISTED: Cell<Option<Instant>> = const { Cell::new(None) };
     static EARLY: Cell<Option<(HWINEVENTHOOK, Instant)>> = const { Cell::new(None) };
 }
 
@@ -1058,7 +1061,14 @@ pub fn watch(post: Post<Change>) {
                 crate::taskbar::cover();
                 Change::Taskbar
             }
-            _ => Change::List,
+            _ => {
+                let now = Instant::now();
+                if LISTED.get().is_some_and(|t| now - t < LISTS) {
+                    return;
+                }
+                LISTED.set(Some(now));
+                Change::List
+            }
         };
         tell(what);
     }

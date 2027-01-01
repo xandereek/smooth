@@ -807,22 +807,24 @@ impl Reel {
         match turn {
             Turn::Cut => return kids.Remove(&old),
             Turn::Slide(way, words) => {
-                // Cards lie a little apart. A line does not have to go all the way to be out of sight.
-                let far = if words { (self.size.1 * 7.0).min(self.size.0 * 0.7) } else { self.size.0 * 1.06 }.round();
-                go(&old, h!("Offset.X"), None, -way * far, on, after)?;
                 // It may be there already, beside the one that was pulled away.
                 let waited = self.beside.as_ref().filter(|b| b.2 == way).map(|b| pulled + b.2 * self.size.0 * Self::APART);
                 self.lonely()?;
-                go(&holder, h!("Offset.X"), Some(waited.unwrap_or(way * far)), 0.0, on, if waited.is_some() { Duration::ZERO } else { after })?;
-                if waited.is_some() {
+                if let Some(from) = waited {
+                    let span = (self.size.0 * Self::APART).round();
+                    go(&old, h!("Offset.X"), None, -way * span, on, Duration::ZERO)?;
+                    go(&holder, h!("Offset.X"), Some(from), 0.0, on, Duration::ZERO)?;
                     fade_late(&old, 0.0, time, Duration::ZERO)?;
-                    self.gone.push((old, shown, now + time + Duration::from_millis(350)));
-                    return Ok(());
-                }
-                if words {
-                    // It is seen leaving, and not only the next one coming.
-                    fade_late(&old, 0.0, time, after)?;
-                    fade(&holder, Some(0.0), 1.0, time, after)?;
+                } else {
+                    // Cards lie a little apart. A line does not have to go all the way to be out of sight.
+                    let far = if words { (self.size.1 * 7.0).min(self.size.0 * 0.7) } else { self.size.0 * 1.06 }.round();
+                    go(&old, h!("Offset.X"), None, -way * far, on, after)?;
+                    go(&holder, h!("Offset.X"), Some(way * far), 0.0, on, after)?;
+                    if words {
+                        // It is seen leaving, and not only the next one coming.
+                        fade_late(&old, 0.0, time, after)?;
+                        fade(&holder, Some(0.0), 1.0, time, after)?;
+                    }
                 }
             }
             Turn::Morph => {

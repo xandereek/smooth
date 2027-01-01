@@ -595,7 +595,8 @@ impl Overlay {
                 }
                 self.ours = ours.map(|o| o.to_vec());
                 if let Some(target) = &self.liquid {
-                    target.set_live(self.ours.as_deref().filter(|_| self.seen));
+                    target.set_live(self.ours.as_deref().filter(|_| !self.kept_off));
+                    target.set_paused(!self.seen);
                     if let Some(w) = raw_wall.filter(|_| ours.is_none() || !target.shows_desktop()) {
                         target.set_wallpaper(w.w, w.h, &w.bgra);
                     }
@@ -663,6 +664,7 @@ impl Overlay {
         if let Some(target) = self.liquid.as_mut().filter(|_| news) {
             target.redraw();
             if seen {
+                target.set_paused(false);
                 target.set_live(self.ours.as_deref());
             }
         }
@@ -679,11 +681,14 @@ impl Overlay {
         let seen = sees && !self.out && (self.side != Side::Gone || self.hide_at.is_some());
         let news = self.look_behind(seen);
         if !seen {
-            if self.rests.take_if(|t| *t <= Instant::now()).is_some() {
-                // What it showed last would be old the next time.
+            if !sees || self.kept_off {
+                self.rests = None;
                 if let Some(target) = &mut self.liquid {
                     target.set_live(None);
-                    target.render(vec![], vec![], LiquidParams::from_palette(&st.pal, self.scale, None), false, most);
+                }
+            } else if self.rests.take_if(|t| *t <= Instant::now()).is_some() {
+                if let Some(target) = &mut self.liquid {
+                    target.set_paused(true);
                 }
             }
             return;
@@ -2288,7 +2293,6 @@ impl Overlay {
     /// takes the topmost one under the pointer, and would find nothing but ours. Returns when to look again.
     fn fit(&mut self, now: Instant) -> Option<Instant> {
         let open = [&self.pop, &self.sheet, &self.menu, &self.submenu, &self.note, &self.tip, &self.cargo].into_iter().any(|s| s.is_some())
-            || self.short.is_some()
             || self.bar.iter().any(|b| !matches!(b.1.what, What::Island(_)))
             || !self.leaving.is_empty()
             || self.stage.is_some()
@@ -2297,10 +2301,11 @@ impl Overlay {
             || self.shot_flight.is_some()
             || self.held.is_some()
             || self.target.iter().flatten().any(|f| f.at().is_some());
-        let furthest = self.bar.iter().map(|b| &b.1).chain(&self.keys).chain(self.news.iter().map(|n| &n.0)).map(|s| self.seat(s.rect).far()).fold(self.depth, f32::max);
+        let furthest =
+            self.bar.iter().map(|b| &b.1).chain(&self.keys).chain(self.news.iter().map(|n| &n.0)).chain(self.short.iter().map(|n| &n.0)).map(|s| self.seat(s.rect).far()).fold(self.depth, f32::max);
         let rest = (!open).then(|| ((furthest + REACH) * self.scale).ceil() as i32);
         let full = if self.edge.upright() { self.m.w } else { self.m.h };
-        let left = self.bar.iter().map(|b| &b.1).chain(self.news.iter().map(|n| &n.0)).map(|s| s.glass.left(now)).max().unwrap_or_default();
+        let left = self.bar.iter().map(|b| &b.1).chain(self.news.iter().map(|n| &n.0)).chain(self.short.iter().map(|n| &n.0)).map(|s| s.glass.left(now)).max().unwrap_or_default();
         let h = |still| smooth_core::layout::show_height(self.reach, rest, full, still);
         let (to, then) = (h(left.is_zero()), h(true));
         self.span(to);

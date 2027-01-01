@@ -1693,7 +1693,7 @@ impl App {
         let Some(s) = self.screens[n].surface(slot).filter(|_| self.st.track.is_some()) else { return false };
         match &s.what {
             What::Island(Island::Pill) => self.st.pill(self.screens[n].m.id) == Pill::Media,
-            What::MediaKeys | What::Player => true,
+            What::MediaKeys | What::Player | What::Quick(Quick::Song) => true,
             What::Home => s.page.song_area().is_some_and(|r| r.inset(-8.0, -8.0).contains(x - s.rect.x, y - s.rect.y)),
             _ => false,
         }
@@ -1754,6 +1754,15 @@ impl App {
         self.put_song(0.0, self.motion.song());
         self.pulled = None;
     }
+    /// A wheel without raw touchpad contact reports has paused, or a skipped song timed out waiting for the player.
+    pub fn song_settled(&mut self) {
+        if self.pulled.as_ref().is_some_and(|p| !p.gone) {
+            self.pad.spend();
+            self.let_song_go();
+        } else {
+            self.song_returns();
+        }
+    }
     /// Two fingers or a wheel have pushed the song aside by so much.
     fn push_song(&mut self, n: usize, slot: Slot, by: f32) {
         if self.pulled.as_ref().is_none_or(|p| p.gone) {
@@ -1761,15 +1770,9 @@ impl App {
             smooth_platform::touchpad::listen(Some(self.screens[0].input));
         }
         self.pull_song(|s, now| s.on(by, now));
-        if self.fingers {
-            return;
-        }
-        // A wheel that tilts has nothing that could be lifted.
-        if self.pulled.as_ref().is_some_and(|p| p.swipe.far()) {
-            self.pad.spend();
-            self.let_song_go();
-        } else {
-            self.later(Tick::Pulled, swipe::QUIET.as_millis() as u64);
+        if !self.fingers {
+            let holds = self.pulled.as_ref().map_or(swipe::QUIET, |p| p.swipe.holds());
+            self.later(Tick::Pulled, holds.as_millis() as u64);
         }
     }
     /// The wheel to the side, which is what two fingers on a touchpad do.

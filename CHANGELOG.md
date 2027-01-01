@@ -3,6 +3,14 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.9.1
+
+### Better
+
+- Switching virtual desktops stays at the full refresh rate of the monitor: live Liquid Glass pauses in place while hidden over normal windows instead of restarting capture or reading back the screen through GDI, the overlay window stays compact for bottom HUD hints, and window-cloak bursts coalesce cleanly.
+- Swiping songs on a precision touchpad holds the card until your fingers lift (including in Quick settings' Music subpage), and the outgoing title and artist continue smoothly off to the side instead of snapping back across the incoming song.
+- Thin sliders in the player and Quick settings no longer leave a faint ring at their tip while at rest, and Alt+Tab on a monitor with no windows of its own keeps full room for its empty-state message.
+
 ## 0.9.0
 
 ### New
