@@ -114,4 +114,4 @@ Keep these defaults intact unless the repo owner asks to change them:
 - **Release checklist:**
   1. Match the version across `Cargo.toml`, `Cargo.lock` (`cargo update --workspace --offline`), and a top `## X.Y.Z` section in `CHANGELOG.md`.
   2. Verify `target\release\smooth.exe --version` and zero `vcruntime140` imports (`dumpbin /imports target\release\smooth.exe | findstr /i vcruntime`).
-  3. Commit, tag `vX.Y.Z`, and push `main` and `vX.Y.Z` to `origin`.
+  3. Commit, tag `vX.Y.Z`, and push `main` and `vX.Y.Z` to `origin`. Note: GitHub Actions (`ci.yml` and `release.yml`) auto-run only on `v*.*.0` tags (e.g. `v0.9.0`, `v1.0.0`), with `workflow_dispatch` available for manual runs on any tag.
