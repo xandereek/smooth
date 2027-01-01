@@ -4,7 +4,9 @@ use smooth_compose::Bitmap;
 use smooth_core::agents::{Agent, Maker, Phase};
 use smooth_core::calendars::{self, Day};
 use smooth_core::color::{Color, Contrast, Palette};
-use smooth_core::config::{Agents, Animations, AppsOn, AtRest, Border, Calendar, Config, Corner, DateShows, Hide, Island, Previews, Profile, Saving, Several, Tool, TrayDrop};
+use smooth_core::config::{
+    Agents, Animations, AppsOn, AtRest, Border, Calendar, Config, Corner, DateShows, Hide, Island, OnScreen, Opens, Others, Previews, Profile, Rows, Saving, Several, ShortAt, Tool, TrayDrop,
+};
 use smooth_core::date::{countdown, minutes, Date};
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
@@ -14,6 +16,7 @@ use smooth_core::ics::Event;
 use smooth_core::jumps::Group;
 use smooth_core::lyrics::{self, Line};
 use smooth_core::release::{Release, Version};
+use smooth_core::screens::Plugged;
 use smooth_core::start::{Folder, StartPins, Tile};
 use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
@@ -57,6 +60,10 @@ pub enum What {
     Tip(String),
     /// A notification on a card in a corner of the screen.
     Note,
+    /// What is new, on an island of its own in a gap of the bar.
+    News,
+    /// The volume or another short message, away from the bar.
+    Short,
     /// Media playback controls floating beside the music pill on hover.
     MediaKeys,
     Settings(Page),
@@ -72,6 +79,8 @@ pub enum Quick {
     Vpn,
     Sound,
     Power,
+    /// What plays, as large as in the player.
+    Song,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +96,8 @@ pub enum Menu {
     Uninstall(String),
     File(String),
     Bar,
+    /// The same on an island, which has settings of its own.
+    Island(Island),
     /// The tools of Windows, as under Win+X.
     System,
     Power,
@@ -95,6 +106,8 @@ pub enum Menu {
     /// The calendars to choose from, for the months and as the second one.
     Calendar,
     SecondCalendar,
+    /// The light at the edge of the screen.
+    Glow,
     /// The typefaces to choose from.
     Fonts,
     /// The screens to change the settings for.
@@ -105,6 +118,8 @@ pub enum Menu {
     Keyboard,
     /// What the pill can show at rest.
     AtRest,
+    /// How wide the title and the artist are in the pill.
+    SongWidth,
     /// What the web is searched with.
     Engine,
     /// The drives the disk island can be about.
@@ -115,7 +130,7 @@ pub enum Menu {
     Card,
     RecycleBin,
     /// The question before a page of the settings starts over, or with About all of them.
-    Reset(Page),
+    Reset(Option<Page>),
     /// How much of the limits is on the bar.
     Limits,
     Stash(u64),
@@ -135,8 +150,11 @@ pub enum Page {
     General,
     Look,
     Bar,
-    /// What the islands are and show.
+    /// Which islands there are and where, and what the meters show.
     Islands,
+    /// The clock, the date and the symbols beside them.
+    Status,
+    Pill,
     /// Their icons on the bar, their windows and the switching between them.
     Apps,
     Home,
@@ -147,11 +165,25 @@ pub enum Page {
     Ai,
     Feeds,
     Privacy,
-    About,
 }
 impl Page {
-    pub const ALL: [Page; 14] =
-        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 15] = [
+        Page::General,
+        Page::Look,
+        Page::Bar,
+        Page::Islands,
+        Page::Status,
+        Page::Pill,
+        Page::Apps,
+        Page::Home,
+        Page::Quick,
+        Page::Search,
+        Page::Alerts,
+        Page::Keys,
+        Page::Ai,
+        Page::Feeds,
+        Page::Privacy,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -205,6 +237,8 @@ pub enum Slide {
     Recent,
     Distance,
     Size,
+    /// How wide the song in the pill is.
+    Song,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +306,8 @@ pub enum Act {
     TakePins,
     /// Open or close a folder in the list of all apps.
     AppFolder(String),
+    /// Show the rest of a page of the settings, or put it away.
+    More(Page),
     /// Go to a letter in all apps.
     Letter(char),
     MoveOut(u32, String),
@@ -289,6 +325,8 @@ pub enum Act {
     Desktop(usize),
     NewDesktop,
     CloseDesktop,
+    /// Any of them, from the view of all windows, which stays.
+    CloseDesk(usize),
     TaskView,
     EmptyRecycleBin,
     /// Say nothing more about that app, or only not when it flashes; or do it again.
@@ -416,6 +454,8 @@ pub enum IconRef {
     Glyph(char),
     App(String),
     File(String),
+    /// A folder of pins.
+    Folder(u32),
 }
 
 #[derive(Clone)]
@@ -550,8 +590,6 @@ pub struct Shot {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Keys {
     pub monitor: isize,
-    /// How wide it was. It stays that way, or the keys would run away from the pointer with the next song.
-    pub width: f32,
     /// Paused with them: the music stays, whatever else there is to show, so that it can go on.
     pub hold: bool,
 }
@@ -567,6 +605,14 @@ pub struct Hint {
 
 /// How long paused music stays in the pill, where one can go on with it.
 const SILENCE: Duration = Duration::from_secs(300);
+
+/// What a short message is on: the pill, the island in a gap of the bar, or glass of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    Pill,
+    Gap,
+    Alone,
+}
 
 /// What the pill is showing while closed; the first that applies.
 #[derive(Clone, Debug, PartialEq)]
@@ -607,6 +653,14 @@ impl TrayDrag {
     }
 }
 
+/// A song beside the one that plays.
+#[derive(Clone)]
+pub struct Neighbour {
+    pub title: String,
+    pub artist: String,
+    pub cover: Option<Rc<Bitmap>>,
+}
+
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -631,6 +685,8 @@ pub struct State {
     pub wins: Vec<os::wins::Win>,
     /// Those of them on other virtual desktops, if Windows is set to show them in Alt+Tab only and not on the bar.
     pub away: Vec<isize>,
+    /// How wide windows are for their height, measured when their pictures are about to be shown.
+    pub shapes: HashMap<isize, f32>,
     /// Window → app id.
     pub owner: HashMap<isize, String>,
     /// Apps with windows that ask to be left out, and why. Those that are shown all the same are among them.
@@ -703,6 +759,10 @@ pub struct State {
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
+    /// The one that is being pushed out of the list.
+    pub pushed: Option<u32>,
+    /// The screen on which the one on show was pulled out of the pill, and how long its place on the bar is.
+    pub pulled: Option<(isize, f32)>,
     /// The sender whose notifications are all listed.
     pub unfolded: Option<String>,
     pub toast: Option<Toast>,
@@ -711,10 +771,26 @@ pub struct State {
     pub code: Option<Code>,
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
+    /// The slider under the pointer, or in its hand.
+    pub hot: Option<Slide>,
     /// The app whose volume the pill shows, and how loud it is, if it is not that of everything.
     pub louder: Option<(String, f32)>,
     /// A new song, or one that was stopped or went on, is shown until then.
     pub song_until: Option<Instant>,
+    /// The cover, small and blurred: the light it throws on the glass of the player.
+    pub glow: Option<Rc<Bitmap>>,
+    /// The website the song comes from, once a window has named both.
+    pub site: Option<&'static str>,
+    /// Which way the last song has left: to the left with 1, as when one goes on to the next; to the right with -1.
+    pub way: f32,
+    /// How wide title and artist stay while the pointer is at the song, so that no key slips away from under it.
+    pub song_stays: Option<f32>,
+    /// How often somebody has skipped here, and which way the last time.
+    pub skips: (u32, f32),
+    /// What comes after this song and what was before it, to be seen beside it while it is pulled aside.
+    pub beside: [Option<Neighbour>; 2],
+    /// The songs before this one, to know when one goes back. The last one is what plays.
+    pub before: Vec<(String, String)>,
     /// Until then the pill of an upright bar lies down for what has begun, see `pill_news`.
     pub told_until: Option<Instant>,
     /// The screen where a panel is open in the place an upright pill would lie down in.
@@ -746,6 +822,8 @@ pub struct State {
     pub update: Update,
     /// A small picture of the desktop of each screen.
     pub desktops: std::collections::HashMap<isize, Rc<Bitmap>>,
+    /// The same blurred, for the glass in the pictures of the settings.
+    pub frost: std::collections::HashMap<isize, Rc<Bitmap>>,
     /// The virtual desktops, known while the bar has something to do with them.
     pub desks: os::desks::Desks,
     pub wallpapers: Vec<String>,
@@ -760,8 +838,12 @@ pub struct State {
     pub field: Option<Field>,
     pub results: Vec<Hit>,
     pub start_folder: Option<u32>,
+    /// Start has opened over the bar, whose apps stay to be seen.
+    pub start_over: bool,
     /// The folders that are open in the list of all apps.
     pub open_folders: std::collections::BTreeSet<String>,
+    /// The pages of the settings that show all they have.
+    pub more: Vec<Page>,
     pub pin_drag: Option<smooth_core::start::Drag>,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
@@ -784,19 +866,33 @@ pub struct State {
     /// The network that is forgotten if somebody says yes.
     pub wifi_forget: Option<String>,
     pub switch: Vec<isize>,
+    /// The switcher is the one of Win+Tab: with the desktops, and open until something is chosen.
+    pub stays: bool,
+    /// Minimised windows whose programs have thrown their picture away.
+    pub blank: HashSet<isize>,
     /// The window under the pointer in the switcher.
     pub pointed: Option<isize>,
+    /// The notification in the list under the pointer.
+    pub pointed_note: Option<u32>,
+    /// The list somebody asked for, which comes before the one that is chosen in the settings.
+    pub asked_tab: Option<Tab>,
+    /// The desktop under it.
+    pub pointed_desk: Option<usize>,
     pub monitor: isize,
     /// The main one of the screens with a bar.
     pub main: isize,
     /// All screens with a bar.
     pub bars: Vec<isize>,
+    /// Where along the bar of a screen there are icons of the desktop, if it is to keep off them.
+    pub icons_below: std::collections::HashMap<isize, Vec<(f32, f32)>>,
     /// All that are connected, the main one first, with a bar or without.
     pub displays: Vec<Display>,
     /// The one the settings are changed for, if not for all of them.
     pub only: Option<String>,
     /// Where the slider for the size is, until everything is that large.
     pub size: Option<f32>,
+    /// A slider goes along with the pointer.
+    pub sliding: bool,
     /// The only screen that tells about the newest notification or code; none if all of them do.
     pub told_on: Option<isize>,
     pub claude_ready: bool,
@@ -814,27 +910,28 @@ pub struct Display {
     /// Stays the same when the computer or the screen starts again.
     pub key: String,
     pub name: String,
+    pub plugged: Plugged,
 }
 impl Display {
-    /// Two of the same make get a number, from left to right.
-    pub fn list(all: &[os::util::Monitor], names: &HashMap<String, os::util::MonitorName>) -> Vec<Display> {
+    /// Two of the same make get a number, from left to right. `known`: those the settings have something to say about.
+    pub fn list(all: &[os::util::Monitor], names: &HashMap<String, os::util::MonitorName>, known: &BTreeMap<String, OnScreen>) -> Vec<Display> {
         let name = |m: &os::util::Monitor| match names.get(&m.name) {
             Some(n) if !n.label.is_empty() => n.label.clone(),
             _ => tr("Screen {}").replace("{}", m.name.trim_start_matches(|c: char| !c.is_ascii_digit())),
         };
         let path = |m: &os::util::Monitor| names.get(&m.name).map(|n| &n.path);
-        let display = |m: &os::util::Monitor| {
+        // Some virtual screens share one path. Their names in Windows are different.
+        let alone = |m: &os::util::Monitor| path(m).filter(|p| all.iter().filter(|o| path(o) == Some(*p)).count() == 1);
+        let plugged = |m: &os::util::Monitor| Plugged { path: alone(m).unwrap_or(&m.name).clone(), edid: names.get(&m.name).map(|n| n.edid.clone()).unwrap_or_default() };
+        let all_plugged: Vec<_> = all.iter().map(plugged).collect();
+        let keys = smooth_core::screens::recognise(&all_plugged, known);
+        let display = |((m, plugged), key): ((&os::util::Monitor, Plugged), String)| {
             let label = name(m);
             let same = || all.iter().filter(|o| name(o) == label);
             let before = same().filter(|o| (o.x, o.y) < (m.x, m.y)).count();
-            Display {
-                monitor: m.id,
-                // Some virtual screens share one path. Their names in Windows are different.
-                key: path(m).filter(|p| all.iter().filter(|o| path(o) == Some(*p)).count() == 1).unwrap_or(&m.name).clone(),
-                name: if same().count() > 1 { format!("{label} ({})", before + 1) } else { label },
-            }
+            Display { monitor: m.id, key, plugged, name: if same().count() > 1 { format!("{label} ({})", before + 1) } else { label } }
         };
-        all.iter().map(display).collect()
+        all.iter().zip(all_plugged).zip(keys).map(display).collect()
     }
 }
 
@@ -848,6 +945,16 @@ pub struct NoteRow {
     pub group: Option<String>,
     /// All of that sender are listed.
     pub open: bool,
+}
+impl NoteRow {
+    /// What gets rid of it, and of those behind it if they are not listed.
+    pub fn dismiss(&self, id: u32) -> Act {
+        if self.open || self.behind.is_empty() {
+            Act::NoteDismiss(id)
+        } else {
+            Act::NotesDismiss(std::iter::once(id).chain(self.behind.iter().copied()).collect())
+        }
+    }
 }
 impl State {
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
@@ -868,6 +975,7 @@ impl State {
             apps: vec![],
             wins: vec![],
             away: vec![],
+            shapes: Default::default(),
             owner: Default::default(),
             left_out: vec![],
             names: Default::default(),
@@ -918,13 +1026,23 @@ impl State {
             top: vec![],
             notes: vec![],
             notes_denied: false,
+            pushed: None,
+            pulled: None,
             unfolded: None,
             toast: None,
             code: None,
             shot: None,
             volume_until: None,
+            hot: None,
             louder: None,
             song_until: None,
+            glow: None,
+            site: None,
+            way: 1.0,
+            song_stays: None,
+            skips: (0, 1.0),
+            beside: [None, None],
+            before: vec![],
             told_until: None,
             no_place: Cell::new(None),
             lyrics: None,
@@ -949,6 +1067,7 @@ impl State {
             github: vec![],
             update: Update::default(),
             desktops: Default::default(),
+            frost: Default::default(),
             desks: Default::default(),
             wallpapers: vec![],
             recent: vec![],
@@ -960,7 +1079,9 @@ impl State {
             field: None,
             results: vec![],
             start_folder: None,
+            start_over: false,
             open_folders: Default::default(),
+            more: vec![],
             pin_drag: None,
             clips: vec![],
             sort: Sort::All,
@@ -973,13 +1094,20 @@ impl State {
             wifi_open: None,
             wifi_forget: None,
             switch: vec![],
+            stays: false,
+            blank: HashSet::new(),
             pointed: None,
+            pointed_note: None,
+            asked_tab: None,
+            pointed_desk: None,
             monitor: 0,
             main: 0,
             bars: vec![],
+            icons_below: Default::default(),
             displays: vec![],
             only: None,
             size: None,
+            sliding: false,
             told_on: None,
             claude_ready: false,
             autostart: false,
@@ -1130,6 +1258,17 @@ impl State {
         let app = self.apps.iter().find(|a| a.id == *id).or_else(|| self.apps.iter().filter(|a| under(&a.id)).max_by_key(|a| a.id.len()));
         app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).to_string()
     }
+    /// Go to the list that the panel of the pill opens with.
+    pub fn first_tab(&mut self) {
+        self.tab = match (self.asked_tab.take(), self.cfg.home.opens) {
+            (Some(t), _) => t,
+            // The words belong to the song that played then.
+            (_, Opens::Last) if self.tab != Tab::Lyrics => self.tab,
+            (_, Opens::Last | Opens::Notifications) => Tab::Notes,
+            (_, Opens::Stash) => Tab::Stash,
+            (_, Opens::Todo) => Tab::Todo,
+        };
+    }
     /// The list of notifications: the newest of each sender with the others behind it. With one sender there is nothing
     /// to keep apart.
     pub fn note_rows(&self) -> Vec<NoteRow> {
@@ -1162,6 +1301,10 @@ impl State {
         let apps: Vec<(&str, &str)> = self.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         smooth_core::tasks::match_app("", &exe, &apps).map_or(exe, |i| self.apps[i].id.clone())
     }
+    /// How wide a window is for its height.
+    pub fn shape(&self, h: isize) -> f32 {
+        self.shapes.get(&h).copied().unwrap_or(1.6)
+    }
     pub fn app_name(&self, id: &str) -> String {
         if let Some(a) = self.app(id) {
             return a.name.clone();
@@ -1189,35 +1332,43 @@ impl State {
     }
     /// Whether the bar of a screen leaves out what is on the others.
     fn own_only(&self, monitor: isize) -> bool {
-        let on = self.cfg.bar.apps_on;
+        let on = self.cfg.bar.whose_apps();
         self.bars.len() > 1 && (on == AppsOn::Own || on == AppsOn::MainAndOwn && monitor != self.main)
     }
     /// Whether a window counts as being on a screen. Those on a screen without a bar are with the main one, or no bar had them.
     fn belongs(&self, w: &os::wins::Win, monitor: isize) -> bool {
         w.monitor == monitor || monitor == self.main && !self.bars.contains(&w.monitor)
     }
-    /// The screens that can differ from each other. One alone follows the settings for all of them.
-    pub fn choice(&self) -> &[Display] {
-        if self.cfg.bar.all_screens && self.displays.len() > 1 {
-            &self.displays
-        } else {
-            &[]
-        }
+    /// The screens whose islands can be arranged by themselves. The main one has those of the settings.
+    pub fn choice(&self) -> impl Iterator<Item = &Display> {
+        let own = self.cfg.bar.others == Others::Own;
+        self.displays.iter().filter(move |d| own && self.beside(d.monitor))
     }
     pub fn only(&self) -> Option<&Display> {
-        self.choice().iter().find(|d| Some(&d.key) == self.only.as_ref())
+        self.choice().find(|d| Some(&d.key) == self.only.as_ref())
     }
     /// What the settings call a screen.
-    fn key(&self, monitor: isize) -> &str {
-        self.choice().iter().find(|d| d.monitor == monitor).map_or("", |d| &d.key)
+    pub fn key(&self, monitor: isize) -> &str {
+        self.displays.iter().find(|d| d.monitor == monitor).map_or("", |d| &d.key)
+    }
+    /// Does this screen have a bar next to the one of the main screen?
+    pub fn beside(&self, monitor: isize) -> bool {
+        monitor != self.main && self.bars.contains(&monitor)
+    }
+    /// Whether the bar of a screen only adds what is its own.
+    fn extends(&self, monitor: isize) -> bool {
+        self.cfg.bar.others == Others::Extend && self.beside(monitor)
     }
     pub fn hide_on(&self, monitor: isize) -> Hide {
         self.cfg.bar.hide_on(self.key(monitor))
     }
     /// The islands of a screen, from left to right.
     pub fn islands_on(&self, monitor: isize) -> impl Iterator<Item = Island> + '_ {
-        let key = self.key(monitor);
-        self.cfg.bar.islands().filter(move |i| self.cfg.bar.is_on(*i, key))
+        self.cfg.bar.islands_on(self.key(monitor), !self.beside(monitor))
+    }
+    /// Where they are on its bar.
+    pub fn rows(&self, monitor: isize) -> &Rows {
+        self.cfg.bar.rows_on(self.key(monitor), !self.beside(monitor))
     }
     /// The app buttons of one screen.
     pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
@@ -1318,39 +1469,81 @@ impl State {
     /// The corner of that screen that has a card for the newest notification now.
     pub fn card(&self, monitor: isize) -> Option<Corner> {
         let there = self.tells(monitor) && self.toast.as_ref().is_some_and(|t| t.until > Instant::now());
-        Some(self.cfg.alerts.card).filter(|c| there && *c != Corner::Off)
+        Some(self.cfg.alerts.corner()).filter(|c| there && (*c != Corner::Off || self.pulled(monitor).is_some()))
+    }
+    /// The place that the pill of that screen keeps for a notification that was pulled out of it.
+    pub fn pulled(&self, monitor: isize) -> Option<f32> {
+        self.pulled.filter(|p| p.0 == monitor && self.toast.is_some()).map(|p| p.1)
+    }
+    /// The same, while its place there is in the pill.
+    pub fn kept(&self, monitor: isize) -> Option<f32> {
+        self.pulled(monitor).filter(|_| !self.cfg.alerts.in_gap)
+    }
+    /// Something that is told in a word, and for a moment.
+    fn short(&self) -> Option<Pill> {
+        let now = Instant::now();
+        if self.volume_until.is_some_and(|t| t > now) {
+            Some(Pill::Volume)
+        } else if self.light.is_some_and(|l| l.1 > now) {
+            Some(Pill::Light)
+        } else if self.keyboard_until.is_some_and(|t| t > now) && self.keyboard.layout().is_some() {
+            Some(Pill::Keyboard)
+        } else {
+            self.hint.as_ref().filter(|h| h.until > now).map(|_| Pill::Hint)
+        }
+    }
+    /// Which piece of glass that is on.
+    pub fn short_on(&self) -> Told {
+        let a = &self.cfg.alerts;
+        match a.short {
+            ShortAt::Pill => Told::Pill,
+            ShortAt::News if a.corner() == Corner::Off => [Told::Pill, Told::Gap][a.in_gap as usize],
+            _ => Told::Alone,
+        }
+    }
+    /// The screen whose brightness the keys change.
+    pub fn own_screen(&self) -> Option<&os::power::Screen> {
+        self.screens.iter().find(|s| s.own)
+    }
+    /// What shows on glass of its own, away from the bar.
+    pub fn alone(&self) -> Option<Pill> {
+        self.short().filter(|_| self.short_on() == Told::Alone)
     }
     /// What the pill of that screen shows.
     pub fn pill(&self, monitor: isize) -> Pill {
-        let now = Instant::now();
-        if self.volume_until.is_some_and(|t| t > now) {
-            Pill::Volume
-        } else if self.light.is_some_and(|l| l.1 > now) {
-            Pill::Light
-        } else if self.keyboard_until.is_some_and(|t| t > now) && self.keyboard.layout().is_some() {
-            Pill::Keyboard
-        } else if self.hint.as_ref().is_some_and(|h| h.until > now) {
-            Pill::Hint
-        } else {
-            self.pill_below(monitor)
+        if self.extends(monitor) {
+            // The rest is on the main screen.
+            return self.told(monitor).filter(|_| !self.cfg.alerts.in_gap).unwrap_or(Pill::Idle);
         }
+        self.short().filter(|_| self.short_on() == Told::Pill).unwrap_or_else(|| self.pill_below(monitor))
     }
     /// What it shows when that moment is over.
     pub fn pill_below(&self, monitor: isize) -> Pill {
-        let now = Instant::now();
-        let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now && self.tells(monitor) && self.cfg.alerts.card == Corner::Off);
-        let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
-        if shot.is_some() && shot > toast {
-            // Of these two whichever came last.
-            Pill::Shot
-        } else if toast.is_some() {
-            Pill::Toast
-        } else if self.tells(monitor) && self.code.as_ref().is_some_and(|c| c.until > now) {
-            Pill::Code
-        } else if self.music().is_some() && self.song_until.is_some_and(|t| t > now) {
+        if let Some(told) = self.told(monitor).filter(|_| !self.cfg.alerts.in_gap) {
+            told
+        } else if self.music().is_some() && self.song_until.is_some_and(|t| t > Instant::now()) {
             Pill::Media
         } else {
             self.pill_rest()
+        }
+    }
+    /// What an island of its own tells in a gap of the bar of that screen, and would only be in the pill for a moment.
+    pub fn news(&self, monitor: isize) -> Option<Pill> {
+        let short = self.short().filter(|_| self.short_on() == Told::Gap);
+        short.or_else(|| self.told(monitor).filter(|_| self.cfg.alerts.in_gap))
+    }
+    /// Something has come: a notification, a screenshot or a code.
+    fn told(&self, monitor: isize) -> Option<Pill> {
+        let now = Instant::now();
+        let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now && self.tells(monitor) && self.cfg.alerts.corner() == Corner::Off && self.pulled(monitor).is_none());
+        let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
+        if shot.is_some() && shot > toast {
+            // Of these two whichever came last.
+            Some(Pill::Shot)
+        } else if toast.is_some() {
+            Some(Pill::Toast)
+        } else {
+            self.code.as_ref().filter(|c| c.until > now && self.tells(monitor)).map(|_| Pill::Code)
         }
     }
     /// What it shows when nothing has just happened. That can last for hours.
@@ -1375,6 +1568,57 @@ impl State {
         let Some(now) = &self.track else { return false };
         let Some(next) = next else { return true };
         !open && now.playing && !next.playing && now.app == next.app && (self.next_event().is_some() || !self.busy_agents().is_empty())
+    }
+    /// The song that would come from that side: from the right (1) the next, from the left the one before, or this one from its
+    /// beginning, as players do after some seconds.
+    pub fn neighbour(&self, from: f32) -> Option<Neighbour> {
+        let t = self.track.as_ref()?;
+        if from < 0.0 && t.now() > 3.0 {
+            return Some(Neighbour { title: t.title.clone(), artist: t.artist.clone(), cover: self.cover.as_ref().map(|c| c.1.clone()) });
+        }
+        self.beside[(from < 0.0) as usize].clone()
+    }
+    /// The windows to choose from that are shown on that screen, and their places among all. With all windows at a glance each screen
+    /// has its own.
+    pub fn switch_on(&self, monitor: isize) -> Vec<(usize, isize)> {
+        let there = |h: isize| !self.stays || self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor);
+        self.switch.iter().copied().enumerate().filter(|w| there(w.1)).collect()
+    }
+    pub fn set_cover(&mut self, p: Arc<Pixels>) {
+        let tint = smooth_core::color::accent(&p.rgba());
+        let mut glow = p.shrink(48, 48);
+        glow.blur(7);
+        self.glow = Some(Bitmap::new(glow.w, glow.h, glow.bgra));
+        self.cover = Some((p.clone(), Bitmap::new(p.w, p.h, p.bgra.clone()), tint));
+    }
+    pub fn set_frost(&mut self, monitor: isize, p: &Pixels) {
+        let mut p = p.shrink(96, 60);
+        p.blur(3);
+        self.frost.insert(monitor, Bitmap::new(p.w, p.h, p.bgra));
+    }
+    /// A browser only says that it plays something. The page in front of one of its windows may say where. It is remembered,
+    /// as another page can come to the front.
+    pub fn look_for_site(&mut self) {
+        let Some(t) = self.track.as_ref().filter(|t| self.site.is_none() && !t.title.is_empty()) else { return };
+        let song = t.title.to_lowercase();
+        self.site = self.wins.iter().filter(|w| w.title.to_lowercase().contains(&song)).find_map(|w| smooth_core::tasks::site(&w.title));
+    }
+    /// Another song is there. `asked`: which way somebody has just skipped here. The keys of a keyboard or of a headset are
+    /// only heard by the player, but the song before last coming back says enough.
+    pub fn song_came(&mut self, next: (String, String), asked: Option<f32>) {
+        if self.before.last() == Some(&next) {
+            return;
+        }
+        let back = self.before.len() > 1 && self.before[self.before.len() - 2] == next;
+        self.way = asked.unwrap_or(if back { -1.0 } else { 1.0 });
+        if back {
+            self.before.pop();
+        } else {
+            self.before.push(next);
+            if self.before.len() > 30 {
+                self.before.remove(0);
+            }
+        }
     }
     /// How long the pill shows what has become of the music, if that is news.
     pub fn song_news(&self, next: Option<&os::media::Track>) -> Option<Duration> {
@@ -1404,12 +1648,30 @@ impl State {
     pub fn pill_lies(&self, monitor: isize) -> bool {
         let (what, now) = (self.pill(monitor), Instant::now());
         let news = [self.told_until, self.song_until.filter(|_| what == Pill::Media)].into_iter().flatten().any(|t| t > now);
-        let more = what != self.pill_rest() || news || self.keys.is_some_and(|k| k.monitor == monitor);
+        let more = what != self.rest_on(monitor) || news || self.keys.is_some_and(|k| k.monitor == monitor);
         self.cfg.bar.edge.upright() && what != Pill::Idle && more && self.no_place.get() != Some(monitor)
+    }
+    /// Whether the pill has the keys of its music in it. Beside an upright bar they have no pill of their own.
+    pub fn keys_within(&self, monitor: isize) -> bool {
+        let c = &self.cfg.pill;
+        let wanted = c.keys && (!c.keys_pill || self.cfg.bar.edge.upright());
+        wanted && (c.keys_always || self.keys.is_some_and(|k| k.monitor == monitor)) && self.pill_below(monitor) == Pill::Media
+    }
+    /// What the pill of that screen shows when nothing has just happened.
+    pub fn rest_on(&self, monitor: isize) -> Pill {
+        if self.extends(monitor) {
+            Pill::Idle
+        } else {
+            self.pill_rest()
+        }
+    }
+    /// Whether the pill of that screen is only there when it has something to say.
+    pub fn pill_comes(&self, monitor: isize) -> bool {
+        self.cfg.pill.at_rest == AtRest::Nothing || self.extends(monitor)
     }
     /// Whether the pill stays off the bar, as it has nothing to say.
     pub fn pill_away(&self, monitor: isize) -> bool {
-        self.cfg.pill.at_rest == AtRest::Nothing && self.pill(monitor) == Pill::Idle
+        self.pill_comes(monitor) && self.pill(monitor) == Pill::Idle
     }
     /// T3 Code, if it is installed.
     pub fn t3(&self) -> Option<&os::apps::App> {
@@ -1588,7 +1850,10 @@ pub mod tests {
         st.tasks = vec![task("pin", &[], true), task("a", &[10, 11], false), task("b", &[12], false)];
         let shown = |st: &State, m| st.tasks_on(m).iter().map(|t| format!("{}{}", t.id, t.windows.len())).collect::<Vec<_>>().join(" ");
         let windows = |st: &State, id, m| st.windows_on(id, m).iter().map(|w| w.hwnd).collect::<Vec<_>>();
+        assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a1 b1".into(), "a1".into()), "nothing is there twice");
+        st.cfg.bar.others = Others::Same;
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "pin0 a2 b1".into()));
+        st.cfg.bar.others = Others::Own;
         st.cfg.bar.apps_on = AppsOn::MainAndOwn;
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "a1".into()));
         assert_eq!((windows(&st, "a", 1), windows(&st, "a", 2)), (vec![10, 11], vec![11]));
@@ -1612,24 +1877,39 @@ pub mod tests {
     fn screens_are_told_apart() {
         let m = |id, n: u8, x| os::util::Monitor { id, name: format!(r"\\.\DISPLAY{n}"), x, y: 0, w: 1920, h: 1080, scale: 1.0, primary: id == 1 };
         let all = [m(1, 1, 0), m(2, 2, -1920), m(3, 3, 1920), m(4, 4, 3840), m(5, 5, 5760)];
-        let name = |n: u8, path: &str, label: &str| (format!(r"\\.\DISPLAY{n}"), os::util::MonitorName { path: path.into(), label: label.into() });
+        let name = |n: u8, path: &str, label: &str| (format!(r"\\.\DISPLAY{n}"), os::util::MonitorName { path: path.into(), label: label.into(), edid: String::new() });
         let names = HashMap::from([name(1, "p1", "Desk"), name(2, "p2", "Desk"), name(3, "p3", ""), name(4, "twin", "Glasses"), name(5, "twin", "Remote")]);
-        let v = Display::list(&all, &names);
+        let v = Display::list(&all, &names, &BTreeMap::new());
         assert_eq!(v.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Desk (2)", "Desk (1)", "Screen 3", "Glasses", "Remote"]);
         assert_eq!(v.iter().map(|d| d.key.as_str()).collect::<Vec<_>>(), ["p1", "p2", "p3", r"\\.\DISPLAY4", r"\\.\DISPLAY5"]);
     }
     #[test]
     fn what_is_said_of_one_screen_counts_beside_others() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let display = |monitor, key: &str| Display { monitor, key: key.into(), name: key.into() };
+        let display = |monitor, key: &str| Display { monitor, key: key.into(), name: key.into(), plugged: Default::default() };
         st.displays = vec![display(1, "desk"), display(2, "tv")];
-        st.cfg.bar.on_screen("tv", |s| (s.hide, s.without) = (Some(Hide::Always), vec![Island::Status]));
+        (st.main, st.bars) = (1, vec![1, 2]);
+        st.cfg.bar.others = Others::Own;
+        st.cfg.bar.on_screen("tv", |s| s.hide = Some(Hide::Always));
+        st.cfg.bar.rows_mut("tv", false).put(Island::Status, None);
         st.only = Some("tv".into());
         assert_eq!((st.hide_on(1), st.hide_on(2), st.only().map(|d| d.monitor)), (Hide::Covered, Hide::Always, Some(2)));
         assert_eq!((st.islands_on(1).count(), st.islands_on(2).count()), (3, 2));
-        // Alone, a screen without a clock would be the only one there is.
+        // Alone, a screen without a clock would be the only one there is. It still hides as it was told.
         st.displays.remove(0);
-        assert_eq!((st.hide_on(2), st.islands_on(2).count(), st.only()), (Hide::Covered, 3, None));
+        (st.main, st.bars) = (2, vec![2]);
+        assert_eq!((st.hide_on(2), st.islands_on(2).count(), st.only()), (Hide::Always, 3, None));
+    }
+    #[test]
+    fn the_pill_of_an_extended_screen_only_comes_for_what_is_new() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        (st.main, st.bars) = (1, vec![1, 2]);
+        st.volume_until = Some(Instant::now() + Duration::from_secs(60));
+        st.cfg.alerts.short = ShortAt::Pill;
+        assert_eq!((st.pill(1), st.pill(2)), (Pill::Volume, Pill::Idle), "once is enough");
+        assert_eq!((st.pill_away(1), st.pill_away(2)), (false, true));
+        st.cfg.bar.others = Others::Same;
+        assert_eq!((st.pill(2), st.pill_away(2)), (Pill::Volume, false));
     }
     #[test]
     fn the_calendar_turns_by_what_it_shows() {
@@ -1664,12 +1944,33 @@ pub mod tests {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         let until = Instant::now() + Duration::from_secs(60);
         st.code = Some(Code { digits: "482913".into(), from: "Bank".into(), copied: false, until });
+        assert_eq!([st.news(1), st.news(2), Some(st.pill(1))], [Some(Pill::Code), Some(Pill::Code), Some(Pill::Idle)], "the pill keeps what it has");
+        (st.cfg.alerts.in_gap, st.cfg.alerts.short) = (false, ShortAt::Pill);
         assert_eq!([st.pill(1), st.pill(2)], [Pill::Code, Pill::Code]);
         st.told_on = Some(2);
         assert_eq!([st.pill(1), st.pill(2)], [Pill::Idle, Pill::Code]);
         // The volume belongs to whoever turns it, wherever they look.
         st.volume_until = Some(until);
         assert_eq!([st.pill(1), st.pill(2)], [Pill::Volume, Pill::Volume]);
+    }
+    #[test]
+    fn a_short_message_is_where_it_was_asked_for() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.volume_until = Some(Instant::now() + Duration::from_secs(60));
+        let volume = || Some(Pill::Volume);
+        st.cfg.alerts.short = ShortAt::News;
+        assert_eq!((st.alone(), st.news(1)), (volume(), None), "above the bar, with the notifications");
+        st.cfg.alerts.above = false;
+        let mut on = |short, in_gap, card| {
+            (st.cfg.alerts.short, st.cfg.alerts.in_gap, st.cfg.alerts.card) = (short, in_gap, card);
+            (st.alone(), st.news(1), Some(st.pill(1)).filter(|p| *p != Pill::Idle))
+        };
+        assert_eq!(on(ShortAt::Bottom, true, Corner::Off), (volume(), None, None));
+        assert_eq!(on(ShortAt::Pill, true, Corner::TopLeft), (None, None, volume()));
+        // Like notifications: in the gap, in the pill, or in their corner.
+        assert_eq!(on(ShortAt::News, true, Corner::Off), (None, volume(), None));
+        assert_eq!(on(ShortAt::News, false, Corner::Off), (None, None, volume()));
+        assert_eq!(on(ShortAt::News, true, Corner::TopLeft), (volume(), None, None));
     }
     #[test]
     fn a_stopwatch_counts_up_and_never_ends() {
@@ -1685,7 +1986,19 @@ pub mod tests {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         let note = os::notify::Note { id: 1, app: "a".into(), aumid: String::new(), title: "b".into(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
         st.toast = Some(Toast { note, until: Instant::now() + Duration::from_secs(60), to: To::Sender });
-        assert!(st.pill(1) == Pill::Toast && st.card(1).is_none());
+        assert!(st.card(1) == Some(Corner::Bar) && st.news(1).is_none() && st.pill(1) == Pill::Idle);
+        st.cfg.alerts.above = false;
+        assert!(st.news(1) == Some(Pill::Toast) && st.pill(1) == Pill::Idle && st.card(1).is_none());
+        // In somebody's hand it is on glass of its own there, and the pill never had a place for it.
+        st.pulled = Some((1, 300.0));
+        assert_eq!((st.news(1), st.news(2), st.card(1), st.kept(1)), (None, Some(Pill::Toast), Some(Corner::Off), None));
+        (st.pulled, st.cfg.alerts.in_gap) = (None, false);
+        assert!(st.pill(1) == Pill::Toast && st.news(1).is_none() && st.card(1).is_none());
+        // Pulled out of one pill it is on glass of its own there, and still in the others.
+        st.pulled = Some((1, 300.0));
+        assert_eq!([st.pill(1), st.pill(2)], [Pill::Idle, Pill::Toast]);
+        assert_eq!([st.card(1), st.card(2)], [Some(Corner::Off), None]);
+        st.pulled = None;
         st.cfg.alerts.card = Corner::TopRight;
         assert!(st.pill(1) == Pill::Idle && st.card(1) == Some(Corner::TopRight));
         st.told_on = Some(2);
@@ -1717,6 +2030,7 @@ pub mod tests {
         st.track = Some(track("player", true));
         let soon = Some(Instant::now() + Duration::from_secs(60));
         st.volume_until = soon;
+        st.cfg.alerts.short = ShortAt::Pill;
         assert!(!st.pill_lies(1), "it always does on the others");
         for edge in [Edge::Left, Edge::Right] {
             (st.cfg.bar.edge, st.volume_until) = (edge, soon);
@@ -1728,7 +2042,7 @@ pub mod tests {
             assert!(!st.pill_lies(1), "music can go on for hours");
             st.told_until = soon;
             assert!(st.pill_lies(1));
-            (st.told_until, st.keys) = (None, Some(Keys { monitor: 2, width: 200.0, hold: false }));
+            (st.told_until, st.keys) = (None, Some(Keys { monitor: 2, hold: false }));
             assert!(!st.pill_lies(1) && st.pill_lies(2), "where it is pointed at");
             st.keys = None;
         }
@@ -1737,6 +2051,21 @@ pub mod tests {
         st.track = None;
         assert_eq!((st.pill_news(), st.pill_lies(1)), (None, false));
         assert_ne!(playing, st.pill_news());
+    }
+    #[test]
+    fn a_song_leaves_the_way_one_has_skipped() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let song = |t: &str| (t.to_string(), "Band".to_string());
+        let mut hear = |t: &str, asked| {
+            st.song_came(song(t), asked);
+            st.way
+        };
+        assert_eq!([hear("a", None), hear("b", None), hear("c", None)], [1.0; 3]);
+        // Back with a key of the keyboard, and on again.
+        assert_eq!([hear("b", None), hear("a", None), hear("b", None)], [-1.0, -1.0, 1.0]);
+        // A list that goes round: what was asked for counts more than what it looks like.
+        assert_eq!([hear("a", Some(1.0)), hear("z", Some(-1.0))], [1.0, -1.0]);
+        assert_eq!(hear("z", Some(1.0)), -1.0, "the same song again is no news");
     }
     #[test]
     fn the_pill_keeps_the_song_until_the_next_one() {
@@ -1788,7 +2117,7 @@ pub mod tests {
         st.track = Some(track("player", false));
         st.events = vec![Event { title: "Dentist".into(), place: String::new(), start: st.now + 600, end: st.now + 1200, all_day: false, link: None }];
         assert!(matches!(st.pill(0), Pill::Next(..)));
-        st.keys = Some(Keys { monitor: 1, width: 200.0, hold: true });
+        st.keys = Some(Keys { monitor: 1, hold: true });
         assert_eq!(st.pill(0), Pill::Media);
         st.track = None;
         assert!(matches!(st.pill(0), Pill::Next(..)));
@@ -1806,6 +2135,7 @@ pub mod tests {
         assert_eq!((st.pill(0), st.pill_away(0)), (Pill::Media, false));
         st.track = None;
         assert!(st.pill_away(0));
+        st.cfg.alerts.short = ShortAt::Pill;
         st.volume_until = Some(Instant::now() + Duration::from_secs(60));
         assert!(!st.pill_away(0));
     }
@@ -1889,5 +2219,19 @@ pub mod tests {
         st.now = d.at(23 * 60 + 30);
         st.own = vec![own("Birthday", d.add(1).at(0))];
         assert_eq!(st.next_event(), None);
+    }
+    #[test]
+    fn the_panel_opens_with_what_was_chosen() {
+        let mut st = crate::ui::tests::state();
+        let mut opened = |opens, tab, asked| {
+            (st.cfg.home.opens, st.tab, st.asked_tab) = (opens, tab, asked);
+            st.first_tab();
+            st.tab
+        };
+        assert_eq!(opened(Default::default(), Tab::Todo, None), Tab::Notes, "as in Windows");
+        assert_eq!(opened(Opens::Stash, Tab::Todo, None), Tab::Stash);
+        assert_eq!(opened(Opens::Last, Tab::Todo, None), Tab::Todo);
+        assert_eq!(opened(Opens::Last, Tab::Lyrics, None), Tab::Notes);
+        assert_eq!(opened(Opens::Todo, Tab::Notes, Some(Tab::Stash)), Tab::Stash, "something is carried to it");
     }
 }

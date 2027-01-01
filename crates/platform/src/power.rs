@@ -3,6 +3,7 @@ use crate::Post;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
@@ -164,6 +165,8 @@ pub fn schemes(post: Post<(Option<Mode>, Vec<Plan>)>) -> Sender<Pick> {
 pub struct Screen {
     pub monitor: isize,
     pub level: f32,
+    /// It is wired into the computer, and is the one that the keys are for.
+    pub own: bool,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Cmd {
@@ -403,38 +406,118 @@ fn hdr(m: isize, set: Option<f32>) -> Option<f32> {
 
 /// The laptop panel is asked as such first; everything else only by way of its own cable, never by way of the panel.
 fn level(m: isize, own: Option<isize>, set: Option<f32>) -> Option<f32> {
+    if set.is_some() && std::env::var_os("SMOOTH_TEST").is_some() {
+        return set;
+    }
     (own == Some(m)).then(|| panel(set)).flatten().or_else(|| hdr(m, set)).or_else(|| external(m, set))
 }
 
+/// How long one step takes at least, and how fast the screen follows: most of the way is done after this time.
+const PACE: Duration = Duration::from_millis(10);
+const FOLLOWS: Duration = Duration::from_millis(150);
+/// And how long it takes for a step to get one percent larger than the one before.
+const GAINS: Duration = Duration::from_millis(8);
+/// The next percent on the way to `target`, if the last step was `last` and `took` that long. It sets out with small steps, and ends
+/// with single ones. A monitor on a cable takes some sixteen a second and no more, so in the middle it goes in larger ones.
+fn next_step(now: u8, target: u8, last: u8, took: Duration) -> Option<u8> {
+    let left = now.abs_diff(target);
+    let part = |of: Duration| took.as_secs_f32() / of.as_secs_f32();
+    let step = (left as f32 * part(FOLLOWS)).ceil().min(last as f32 + part(GAINS).ceil()).clamp(1.0, left.max(1) as f32) as u8;
+    (left > 0).then(|| if now < target { now + step } else { now - step })
+}
+
 pub fn brightness(post: Post<Vec<Screen>>) -> Sender<Cmd> {
+    use std::collections::HashMap;
+    use std::sync::mpsc::RecvTimeoutError;
     let (tx, rx) = channel::<Cmd>();
     crate::util::thread("brightness", move || {
         let mut screens: Vec<Screen> = vec![];
+        let mut now_pct: HashMap<isize, u8> = HashMap::new();
+        let mut want_pct: HashMap<isize, u8> = HashMap::new();
         let own = |all: &[crate::util::Monitor]| own_panel(all, built_in_names().as_deref());
-        while let Ok(first) = rx.recv() {
-            // A dragged slider sends many values; only the last one for each screen matters.
-            let (mut look, mut set) = (false, vec![]);
-            for c in std::iter::once(first).chain(rx.try_iter()) {
+        let mut pending: Option<Cmd> = None;
+        let mut took = PACE;
+        // Which way each of them went last, and how far.
+        let mut last: HashMap<isize, (bool, u8)> = HashMap::new();
+        loop {
+            let mut look = false;
+            let first = if let Some(c) = pending.take() {
+                Some(c)
+            } else if want_pct.is_empty() {
+                match rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => break,
+                }
+            } else {
+                rx.try_recv().ok()
+            };
+            for c in first.into_iter().chain(rx.try_iter()) {
                 match c {
                     Cmd::Refresh => look = true,
                     Cmd::Set(m, v) => {
-                        set.retain(|s: &(isize, f32)| s.0 != m);
-                        set.push((m, v.clamp(0.0, 1.0)));
+                        want_pct.insert(m, (v.clamp(0.0, 1.0) * 100.0).round() as u8);
                     }
                 }
             }
-            let mine = if set.is_empty() { None } else { own(&crate::util::monitors()) };
-            for (m, v) in set {
-                if level(m, mine, Some(v)).is_some() {
-                    if let Some(s) = screens.iter_mut().find(|s| s.monitor == m) {
-                        s.level = v;
+            if !want_pct.is_empty() {
+                let started = Instant::now();
+                let mine = own(&crate::util::monitors());
+                let targets: Vec<(isize, u8)> = want_pct.iter().map(|(&m, &w)| (m, w)).collect();
+                for (m, target) in targets {
+                    let cur = match now_pct.get(&m).copied() {
+                        Some(c) => c,
+                        None => {
+                            let known = screens.iter().find(|s| s.monitor == m).map(|s| s.level).or_else(|| level(m, mine, None));
+                            let c = (known.unwrap_or(target as f32 / 100.0).clamp(0.0, 1.0) * 100.0).round() as u8;
+                            now_pct.insert(m, c);
+                            c
+                        }
+                    };
+                    let before = last.get(&m).filter(|l| l.0 == (target > cur)).map_or(0, |l| l.1);
+                    let Some(step) = next_step(cur, target, before, took) else {
+                        want_pct.remove(&m);
+                        last.remove(&m);
+                        continue;
+                    };
+                    let v = step as f32 / 100.0;
+                    if level(m, mine, Some(v)).is_some() {
+                        now_pct.insert(m, step);
+                        last.insert(m, (target > cur, cur.abs_diff(step)));
+                        if let Some(s) = screens.iter_mut().find(|s| s.monitor == m) {
+                            s.level = v;
+                        }
+                        if step == target {
+                            want_pct.remove(&m);
+                            last.remove(&m);
+                        }
+                    } else {
+                        want_pct.remove(&m);
+                    }
+                }
+                took = started.elapsed().max(PACE);
+                if !want_pct.is_empty() {
+                    if let Some(left) = PACE.checked_sub(started.elapsed()) {
+                        match rx.recv_timeout(left) {
+                            Ok(c) => pending = Some(c),
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
                     }
                 }
             }
             if look {
                 let all = crate::util::monitors();
                 let mine = own(&all);
-                screens = all.iter().filter_map(|m| level(m.id, mine, None).map(|level| Screen { monitor: m.id, level })).collect();
+                screens = all
+                    .iter()
+                    .filter_map(|m| {
+                        let lvl = want_pct.get(&m.id).map(|&w| w as f32 / 100.0).or_else(|| level(m.id, mine, None))?;
+                        if !want_pct.contains_key(&m.id) {
+                            now_pct.insert(m.id, (lvl.clamp(0.0, 1.0) * 100.0).round() as u8);
+                        }
+                        Some(Screen { monitor: m.id, level: lvl, own: mine == Some(m.id) })
+                    })
+                    .collect();
                 post(screens.clone());
             }
         }
@@ -481,5 +564,18 @@ mod tests {
     #[test]
     fn structures_have_the_size_windows_expects() {
         assert_eq!((size_of::<ColorInfo>(), size_of::<SetWhite>()), (36, 28));
+    }
+    #[test]
+    fn brightness_gets_faster_and_slower_again_and_is_there_within_a_second() {
+        for (took, from, to) in [(10, 0, 100), (10, 80, 30), (62, 20, 90), (62, 100, 40), (100, 50, 90)] {
+            let (mut now, mut time, mut steps) = (from, 0, vec![]);
+            while let Some(next) = next_step(now, to, steps.last().copied().unwrap_or(0), Duration::from_millis(took)) {
+                steps.push(now.abs_diff(next));
+                (now, time) = (next, time + took);
+            }
+            let top = steps.iter().position(|s| s == steps.iter().max().unwrap()).unwrap();
+            assert!(steps[..=top].is_sorted() && steps[top..].is_sorted_by(|a, b| a >= b), "{steps:?}");
+            assert!(now == to && time <= 1100 && *steps.last().unwrap() == 1, "{took} ms each: {time} ms, {steps:?}");
+        }
     }
 }

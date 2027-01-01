@@ -4,11 +4,13 @@ mod app;
 mod ask;
 mod clips;
 mod drop;
+mod flight;
 mod guard;
 mod icons;
 mod input;
 mod install;
 mod jobs;
+mod lasso;
 mod layout;
 mod overlay;
 mod pick;
@@ -36,6 +38,8 @@ const HELP: &str = "smooth [option]
   --restore     bring the Windows taskbar back
   --install     copy to your programs, with a shortcut
   --uninstall   remove that copy
+  --autostart [on|off]
+                whether it starts with Windows, and how
   --version";
 
 /// How long to wait for Explorer where there is nothing else to do.
@@ -45,7 +49,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
-    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version") {
+    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version" | "--autostart") {
         // A program without a console can still write to the one it was started from.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
@@ -77,6 +81,12 @@ fn main() {
         }
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),
+        "--autostart" => {
+            if matches!(arg(1), "on" | "off") {
+                end(install::set_autostart(arg(1) == "on"));
+            }
+            println!("{}", install::how_it_starts());
+        }
         "--claude-statusline" => install::claude_line(),
         "--version" => println!("{} {}", smooth_core::APP, env!("CARGO_PKG_VERSION")),
         "--help" | "-h" | "/?" => println!("{HELP}"),
@@ -100,12 +110,7 @@ fn run(trial: bool) {
     let screens = var("SMOOTH_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
     let how = app::Run { trial, hands_off: var("SMOOTH_TEST").is_some(), screens };
     if !trial {
-        // A copy that did not end properly may have left the taskbar hidden.
-        taskbar::give_back(PATIENCE);
         guard::start();
-        if !how.hands_off {
-            install::mend_autostart();
-        }
     }
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {

@@ -136,8 +136,12 @@ fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option
     let mut best: Option<i32> = None;
     for i in 0..=low.len() - n {
         if low[i..i + n] == *q {
+            let ends = low.get(i + n).is_none_or(|c| !c.is_alphanumeric());
             let s = if i == 0 && n == low.len() {
                 1000
+            } else if ends && start(i) {
+                // A word of its own says more than the beginning of a longer one: "g hub" is Logitech G HUB and not GitHub.
+                850
             } else if i == 0 {
                 800
             } else if start(i) {
@@ -342,6 +346,8 @@ mod tests {
         assert_eq!(best("qqq", &apps), None);
         assert_eq!(best("", &apps), None);
         assert!(score("steam", "Steam") > score("steam", "Steam Support Center"));
+        assert_eq!(best("g hub", &["GitHub Desktop", "GitHub login status — Claude", "Logitech G HUB", "GitHub"]), Some("Logitech G HUB"));
+        assert_eq!(best("git", &["Logitech G HUB", "GitHub Desktop"]), Some("GitHub Desktop"));
     }
     #[test]
     fn accents_need_not_be_typed() {

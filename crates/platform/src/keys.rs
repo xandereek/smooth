@@ -34,6 +34,8 @@ pub enum Key {
     SwitchDone,
     /// A key pressed while the switcher is open.
     SwitchKey(u16),
+    /// Win+Tab: the switcher that stays open, or closes if it is.
+    Overview,
     VolumeUp,
     VolumeDown,
     Mute,
@@ -51,6 +53,7 @@ pub static WIN: AtomicBool = AtomicBool::new(false);
 /// Win alone and Ctrl+Esc open the Start menu of Windows, so they are left to it.
 pub static THEIR_START: AtomicBool = AtomicBool::new(false);
 pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
+pub static WIN_TAB: AtomicBool = AtomicBool::new(false);
 /// Alt and the key above Tab.
 pub static SAME_APP: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
@@ -61,7 +64,7 @@ pub static NOTES: AtomicBool = AtomicBool::new(false);
 pub static LANGUAGE: AtomicU8 = AtomicU8::new(0);
 /// Whether anybody wants to know of `Key::Lock`.
 pub static LOCKS: AtomicBool = AtomicBool::new(false);
-/// Set by the shell while the window switcher is open.
+/// Set by the shell while the window switcher is open, but not for the one that stays, which has the keyboard.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
@@ -142,6 +145,7 @@ struct On {
     win: bool,
     their_start: bool,
     alt_tab: bool,
+    win_tab: bool,
     volume: bool,
     clips: bool,
     search: bool,
@@ -344,6 +348,7 @@ impl Machine {
             }
             if !self.alt && !ctrl {
                 let k = match vk {
+                    0x09 if on.win_tab && !on.locked && !self.shift => Some(Key::Overview),
                     0x56 if on.clips && !self.shift => Some(Key::Clips),
                     _ if !on.win => None,
                     0x31..=0x39 => Some(Key::App(vk as usize - 0x31, self.shift)),
@@ -513,6 +518,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     win: WIN.load(Relaxed),
                     their_start: THEIR_START.load(Relaxed),
                     alt_tab: ALT_TAB.load(Relaxed),
+                    win_tab: WIN_TAB.load(Relaxed),
                     volume: VOLUME.load(Relaxed),
                     clips: CLIPS.load(Relaxed),
                     search: SEARCH.load(Relaxed),
@@ -554,7 +560,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     let other_mod = h.ctrl || h.alt || h.shift || m.alt || m.shift || m.down[VK_LCONTROL.0 as usize] || m.down[VK_RCONTROL.0 as usize];
                     should_probe_deaf(vk, down, m.win, other_mod, &on, REFUSED.load(Relaxed))
                 });
-                on.locked = (v == VK_TAB && on.alt_tab || on.above_tab) && down && !on.switching && crate::wins::front_is_locked();
+                on.locked = (v == VK_TAB && (on.alt_tab || on.win_tab) || on.above_tab) && down && !on.switching && crate::wins::front_is_locked();
                 // Tried out before it matters: once Windows has seen Win it is too late.
                 on.deaf = probe && !mask_key();
                 let v = STATE.with_borrow_mut(|(m, _)| m.step(vk, down, &on, k.time, injected));
@@ -625,8 +631,21 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On =
-        On { win_only: false, win: true, their_start: false, alt_tab: true, volume: true, clips: true, search: true, notes: true, switching: false, above_tab: false, deaf: false, locked: false };
+    const ALL: On = On {
+        win_only: false,
+        win: true,
+        their_start: false,
+        alt_tab: true,
+        win_tab: true,
+        volume: true,
+        clips: true,
+        search: true,
+        notes: true,
+        switching: false,
+        above_tab: false,
+        deaf: false,
+        locked: false,
+    };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on, 0, false)).collect()
     }
@@ -852,6 +871,21 @@ mod tests {
         // The list of Windows is in front now.
         assert!(run(&mut m, &ALL, &[(TAB, true), (TAB, false), (ALT, false)]).iter().all(|v| *v == Verdict::default()));
         assert_eq!(run(&mut m, &ALL, &[(ALT, true), (TAB, true)])[1].key, Some(Key::Switch(false)));
+    }
+    #[test]
+    fn win_tab() {
+        let mut m = Machine::default();
+        let v = run(&mut m, &ALL, &[(LWIN, true), (TAB, true), (TAB, true), (TAB, false), (TAB, true), (TAB, false), (LWIN, false)]);
+        assert_eq!(v[1], Verdict { swallow: true, mask: true, key: Some(Key::Overview) });
+        assert_eq!((v[2].key, v[4].key, v[6].key), (None, Some(Key::Overview), None), "not for repeats, and no Start in the end");
+        assert!(v[2].swallow && v[3].swallow);
+        // Also in a game, like Alt+Tab.
+        let game = On { win_only: true, win: false, volume: false, clips: false, notes: false, ..ALL };
+        assert_eq!(run(&mut Machine::default(), &game, &[(LWIN, true), (TAB, true)])[1].key, Some(Key::Overview));
+        for on in [On { win_tab: false, ..ALL }, On { locked: true, ..ALL }] {
+            let v = run(&mut Machine::default(), &on, &[(LWIN, true), (TAB, true), (TAB, false), (LWIN, false)]);
+            assert!(v.iter().all(|v| !v.swallow && v.key.is_none()), "left to Windows");
+        }
     }
     #[test]
     fn alt_and_the_key_above_tab() {

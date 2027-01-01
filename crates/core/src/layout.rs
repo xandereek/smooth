@@ -116,6 +116,50 @@ pub fn rows<K: Copy>(parts: [&[Item<K>]; 3], width: f32, gap: f32, margin: f32) 
     out
 }
 
+/// The parts of the bar that lie on one of these icons: where along the bar each begins and ends. `from` and `to` say how far from the
+/// edge the islands are.
+pub fn icons_below(edge: Edge, screen: (f32, f32), (from, to): (f32, f32), icons: &[Rect]) -> Vec<(f32, f32)> {
+    let long = edge.turn(screen).0;
+    let seats = icons.iter().map(|r| edge.seat(screen, *r));
+    seats.filter(|s| s.off < to && s.far() > from && s.at < long && s.end() > 0.0).map(|s| (s.at, s.end())).collect()
+}
+
+/// Each of the three rows, of so many islands, goes beside what is `taken`, as one and by as little as it can. One that finds no
+/// place there stays where it is.
+pub fn beside<K: Copy>(row: &mut [Placed<K>], counts: [usize; 3], taken: &[(f32, f32)], width: f32, gap: f32, margin: f32) {
+    let ends = [0, counts[0], counts[0] + counts[1], row.len()];
+    // The one in the middle comes last, as it has two sides to go to.
+    for part in [0, 2, 1].map(|n| ends[n]..ends[n + 1]).into_iter().filter(|p| !p.is_empty()) {
+        let fits = |by: f32| {
+            let free = |p: &Placed<K>| {
+                let (from, to) = (p.x + by, p.x + by + p.w);
+                let clear = |(a, b): (f32, f32)| to + gap <= a + 0.5 || from >= b + gap - 0.5;
+                let others = row.iter().enumerate().filter(|o| !part.contains(&o.0)).map(|o| (o.1.x, o.1.x + o.1.w));
+                from >= margin - 0.5 && to <= width - margin + 0.5 && taken.iter().copied().chain(others).all(clear)
+            };
+            row[part.clone()].iter().all(free)
+        };
+        let ways = row[part.clone()].iter().flat_map(|p| taken.iter().flat_map(|t| [t.1 + gap - p.x, t.0 - gap - p.w - p.x]));
+        // With no icon near it, or one row on the other for want of room, it does not go anywhere.
+        let hit = row[part.clone()].iter().any(|p| taken.iter().any(|t| p.x < t.1 && p.x + p.w > t.0));
+        let by = ways.filter(|_| hit).map(f32::round).filter(|by| fits(*by)).min_by(|a, b| a.abs().total_cmp(&b.abs()));
+        row[part].iter_mut().for_each(|p| p.x += by.unwrap_or(0.0));
+    }
+}
+
+/// Where along a bar something `len` long finds room between what is `taken`, each from where to where: as close as it can to the end
+/// of the bar (`last`) or to its beginning. Where it `was` it stays for as long as that is free. `None`: no gap is long enough.
+pub fn gap_for(len: f32, taken: &[(f32, f32)], was: Option<f32>, last: bool, width: f32, gap: f32, margin: f32) -> Option<f32> {
+    let free = |at: &f32| {
+        let clear = |&(from, to): &(f32, f32)| at + len + gap <= from + 0.5 || *at >= to + gap - 0.5;
+        *at >= margin - 0.5 && at + len <= width - margin + 0.5 && taken.iter().all(clear)
+    };
+    let end = if last { width - margin - len } else { margin };
+    let beside = taken.iter().map(|t| if last { t.0 - gap - len } else { t.1 + gap });
+    let near = |at: &f32| (at - end).abs();
+    was.filter(free).or_else(|| beside.chain([end]).filter(free).min_by(|a, b| near(a).total_cmp(&near(b))))
+}
+
 /// Where a dragged island belongs, held with its middle at `x`: of all the places it could have, the one closest to
 /// that. `parts` are the rows without it, `now` is where it was, and so is the answer: which row, and which number in it.
 /// What the bar looks like in the meantime plays no part, so nothing can jump to and fro.
@@ -277,6 +321,46 @@ mod tests {
             assert_eq!(edge.slide(r, 7.0), edge.place(screen, Seat { at: 7.0, ..seat }));
         }
         assert_eq!((seat.end(), seat.middle(), seat.far()), (142.0, 121.0, 54.0));
+    }
+    #[test]
+    fn islands_go_beside_the_icons_of_the_desktop() {
+        // The last icon of the first column of a real desktop, the one above it, and one on the screen to the right.
+        let icons = [rect(0.0, 1331.0, 74.0, 70.0), rect(0.0, 1229.0, 74.0, 85.0), rect(2600.0, 1331.0, 74.0, 70.0)];
+        let below = |edge, deep| icons_below(edge, (2560.0, 1440.0), deep, &icons);
+        assert_eq!((below(Edge::Bottom, (8.0, 54.0)), below(Edge::Top, (8.0, 54.0))), (vec![(0.0, 74.0)], vec![]));
+        assert_eq!(below(Edge::Left, (8.0, 54.0)), [(1331.0, 1401.0), (1229.0, 1314.0)]);
+
+        let go = |taken: &[(f32, f32)]| {
+            let part = |w: &[f32]| w.iter().map(|w| Item { kind: (), w: *w }).collect::<Vec<_>>();
+            let parts = [part(&[100.0, 50.0]), part(&[300.0]), part(&[80.0])];
+            let mut row = rows([&parts[0], &parts[1], &parts[2]], 1000.0, 8.0, 8.0);
+            beside(&mut row, parts.map(|p| p.len()), taken, 1000.0, 8.0, 8.0);
+            row.iter().map(|p| p.x).collect::<Vec<_>>()
+        };
+        let rest = [8.0, 116.0, 350.0, 912.0];
+        assert_eq!((go(&[]), go(&[(200.0, 300.0)])), (rest.into(), rest.into()), "nothing is in the way");
+        assert_eq!(go(&[(0.0, 74.0)]), [82.0, 190.0, 350.0, 912.0], "both of the row");
+        assert_eq!(go(&[(0.0, 74.0), (75.0, 149.0)]), [157.0, 265.0, 350.0, 912.0], "past both");
+        assert_eq!(go(&[(925.0, 999.0)]), [8.0, 116.0, 350.0, 837.0]);
+        assert_eq!(go(&[(600.0, 674.0)]), [8.0, 116.0, 292.0, 912.0], "the nearer side");
+        // From here to there everything is full of them.
+        let full: Vec<_> = (0..13).map(|n| (n as f32 * 75.0, n as f32 * 75.0 + 74.0)).collect();
+        assert_eq!(go(&full), rest);
+    }
+    #[test]
+    fn news_goes_into_the_gap_closest_to_the_end() {
+        // Meters and the pill on the left, the apps in the middle, the clock on the right.
+        let bar = [(8.0, 700.0), (1100.0, 1500.0), (2300.0, 2552.0)];
+        let at = |len, last, was| gap_for(len, &bar, was, last, 2560.0, 8.0, 8.0);
+        assert_eq!((at(300.0, true, None), at(300.0, false, None)), (Some(1992.0), Some(708.0)));
+        // Exactly as long as the gap, and longer than one of the two.
+        assert_eq!((at(784.0, true, None), at(785.0, true, None), at(500.0, false, None)), (Some(1508.0), None, Some(1508.0)));
+        // It stays where it is while nobody else wants to be there.
+        assert_eq!([Some(1600.0), Some(720.0), Some(1450.0)].map(|was| at(300.0, true, was)), [Some(1600.0), Some(720.0), Some(1992.0)]);
+        // Nobody is at that end, or nobody at all.
+        assert_eq!(gap_for(300.0, &bar[..2], None, true, 2560.0, 8.0, 8.0), Some(2252.0));
+        assert_eq!([true, false].map(|last| gap_for(300.0, &[], None, last, 2560.0, 8.0, 8.0)), [Some(2252.0), Some(8.0)]);
+        assert_eq!(gap_for(300.0, &[], None, true, 310.0, 8.0, 8.0), None);
     }
     #[test]
     fn a_docked_keyboard_takes_room_and_a_floating_one_does_not() {

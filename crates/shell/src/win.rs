@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::*;
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::SystemServices::{GUID_ACTIVE_POWERSCHEME, GUID_CONSOLE_DISPLAY_STATE, GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS, GUID_POWER_SAVING_STATUS};
@@ -57,10 +58,15 @@ pub enum Ev {
     Lost,
     Wheel(isize, Wheel, i32, i32),
     /// The first finger on a touch screen.
+    /// The wheel to the side: positive is to the right.
+    Tilt(isize, i32, i32, i32),
+    /// Fingers came down on the touchpad, or the last one was lifted.
+    Fingers(bool),
     Touch(isize, Touch, i32, i32),
     /// The keyboard on the screen came up over this part of the desktop (`left, top, right, bottom`), or went away.
     Keyboard(isize, Option<(i32, i32, i32, i32)>),
-    Key(u16),
+    /// A key, and whether it has been down before.
+    Key(u16, bool),
     Char(char),
     Ime(Ime),
     Active(isize, bool),
@@ -140,7 +146,7 @@ thread_local! {
     /// Asked once, until a setting of Windows changes.
     static LINES: Cell<Option<u32>> = const { Cell::new(None) };
     static QUEUE: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) };
-    static TEXT_CURSOR: Cell<bool> = const { Cell::new(false) };
+    static CURSOR: Cell<Cursor> = const { Cell::new(Cursor::Arrow) };
     static HIGH: Cell<u16> = const { Cell::new(0) };
     static CALLED: Cell<bool> = const { Cell::new(false) };
     static WATCHED: Cell<isize> = const { Cell::new(0) };
@@ -189,13 +195,29 @@ fn finger(w: WPARAM) -> bool {
     let mut t = POINTER_INPUT_TYPE::default();
     unsafe { GetPointerType((w.0 & 0xffff) as u32, &mut t).is_ok() && t == PT_TOUCH }
 }
-/// The pointer over text: a text cursor.
-pub fn text_cursor(on: bool) {
-    if TEXT_CURSOR.replace(on) != on {
-        unsafe {
-            if let Ok(c) = LoadCursorW(None, if on { IDC_IBEAM } else { IDC_ARROW }) {
-                SetCursor(Some(c));
-            }
+/// What the pointer looks like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    Arrow,
+    /// Over text.
+    Text,
+    /// Where something can be pulled wider.
+    Width,
+}
+pub fn cursor(c: Cursor) {
+    if CURSOR.replace(c) != c {
+        set_cursor();
+    }
+}
+fn set_cursor() {
+    let name = match CURSOR.get() {
+        Cursor::Arrow => IDC_ARROW,
+        Cursor::Text => IDC_IBEAM,
+        Cursor::Width => IDC_SIZEWE,
+    };
+    unsafe {
+        if let Ok(c) = LoadCursorW(None, name) {
+            SetCursor(Some(c));
         }
     }
 }
@@ -257,10 +279,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_MOUSEWHEEL => {
                 push(Ev::Wheel(me, Wheel::new((w.0 >> 16) as i16 as i32), x, y));
             }
-            WM_SETCURSOR => {
-                if let Ok(c) = LoadCursorW(None, if TEXT_CURSOR.get() { IDC_IBEAM } else { IDC_ARROW }) {
-                    SetCursor(Some(c));
+            WM_INPUT => {
+                if let Some(on) = smooth_platform::touchpad::touched(l.0) {
+                    push(Ev::Fingers(on));
                 }
+                return DefWindowProcW(h, m, w, l);
+            }
+            WM_MOUSEHWHEEL => push(Ev::Tilt(me, (w.0 >> 16) as i16 as i32, x, y)),
+            WM_SETCURSOR => {
+                set_cursor();
                 return LRESULT(1);
             }
             WM_MOUSEACTIVATE => return LRESULT(if takes_front(h) { MA_ACTIVATE } else { MA_NOACTIVATE } as isize),
@@ -284,7 +311,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 // Keys consumed by an input method arrive as VK_PROCESSKEY; do not fire shell shortcuts for them.
                 if w.0 as u16 != VK_PROCESSKEY.0 {
-                    push(Ev::Key(w.0 as u16));
+                    push(Ev::Key(w.0 as u16, l.0 & 1 << 30 != 0));
                 }
                 // Alt+F4 must reach nobody, F10 must not open a menu.
                 if m == WM_KEYDOWN {
@@ -447,10 +474,12 @@ unsafe extern "system" fn listener(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         if m != IDS.get()[0] || m == 0 {
             return DefWindowProcW(h, m, w, l);
         }
-        let asks = w.0 == HSHELL_GETMINRECT as usize;
-        // What it points to is only there during the call.
-        let _ = PostMessageW(Some(hwnd(HEARS.load(Ordering::Relaxed))), m, w, if asks { LPARAM(0) } else { l });
-        if !asks || InSendMessageEx(None) != ISMEX_SEND {
+        let tell = |l| PostMessageW(Some(hwnd(HEARS.load(Ordering::Relaxed))), m, w, LPARAM(l));
+        if w.0 != HSHELL_GETMINRECT as usize {
+            let _ = tell(l.0);
+            return LRESULT(0);
+        }
+        if InSendMessageEx(None) != ISMEX_SEND {
             return LRESULT(0);
         }
         // Anybody can send a number. The one of Windows points to a place on our own stack, above everything of this call.
@@ -458,7 +487,12 @@ unsafe extern "system" fn listener(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         GetCurrentThreadStackLimits(&mut low, &mut high);
         let (q, here) = (l.0 as *mut MinRect, std::ptr::addr_of!(l) as usize);
         let ours = q.is_aligned() && q.addr() > here.max(low) && q.addr() <= high - size_of::<MinRect>();
-        LRESULT((ours && answer(&mut *q)) as isize)
+        let known = ours && answer(&mut *q);
+        if known {
+            // What it points to is only there during the call, so the window goes along itself.
+            let _ = tell((*q).window);
+        }
+        LRESULT(known as isize)
     }
 }
 /// Hear about windows on a thread of its own. Says whether that works.
@@ -536,6 +570,21 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         Ok((id(show), id(input)))
     }
 }
+/// A window right below that one and as large as the screen, for the desktop without its windows. Clicks go through it.
+pub fn stage(above: isize, x: i32, y: i32, w: i32, h: i32) -> Result<isize> {
+    unsafe {
+        let hi = GetModuleHandleW(None)?;
+        let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        let s = CreateWindowExW(ex, CLASS, w!(""), WS_POPUP, x, y, w, h, None, None, Some(hi.into()), None)?;
+        let square = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(s, DWMWA_WINDOW_CORNER_PREFERENCE, &square as *const _ as _, size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32);
+        let _ = SetLayeredWindowAttributes(s, COLORREF(0), 255, LWA_ALPHA);
+        // Not a program in full screen, see `pair`.
+        let _ = SetPropW(s, w!("NonRudeHWND"), Some(HANDLE(1 as _)));
+        let _ = SetWindowPos(s, Some(hwnd(above)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        Ok(id(s))
+    }
+}
 fn takes_front(h: HWND) -> bool {
     unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0 }
 }
@@ -574,9 +623,10 @@ pub fn visible(h: isize, on: bool) {
 }
 pub fn raise(h: isize) {
     unsafe {
-        // The picture of what is being dragged stays above us. Behind one that is not topmost we would not be either.
+        // What spares an OLED screen and the picture of what is being dragged stay above us. Behind one that is not topmost we would not be either.
         let top = |w: &HWND| IsWindowVisible(*w).as_bool() && GetWindowLongW(*w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
-        let after = FindWindowW(w!("SysDragImage"), None).ok().filter(top).unwrap_or(HWND_TOPMOST);
+        let drag = FindWindowW(w!("SysDragImage"), None).ok().filter(top);
+        let after = smooth_platform::wins::cover_over(h).map(hwnd).or(drag).unwrap_or(HWND_TOPMOST);
         let _ = SetWindowPos(hwnd(h), Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     }
 }
@@ -595,27 +645,6 @@ pub fn destroy(h: isize) {
     }
 }
 
-#[repr(C)]
-struct WindowCompositionAttribData {
-    attrib: u32,
-    pv_data: *mut std::ffi::c_void,
-    cb_data: usize,
-}
-const WCA_EXCLUDED_FROM_DDA: u32 = 24;
-type SetWindowCompositionAttributeFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
-
-/// Exclude a window from DXGI Desktop Duplication only (`WCA_EXCLUDED_FROM_DDA`), keeping
-/// `WDA_NONE` so screenshots and Windows Graphics Capture (`Win+Shift+S`, OBS WGC, etc.) still see it.
-pub fn exclude_from_dda(h: isize, exclude: bool) -> bool {
-    unsafe {
-        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else { return false };
-        let Some(proc) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return false };
-        let set_attr: SetWindowCompositionAttributeFn = std::mem::transmute(proc);
-        let mut on = BOOL(i32::from(exclude));
-        let mut data = WindowCompositionAttribData { attrib: WCA_EXCLUDED_FROM_DDA, pv_data: (&mut on as *mut BOOL).cast(), cb_data: std::mem::size_of::<BOOL>() };
-        set_attr(hwnd(h), &mut data).as_bool()
-    }
-}
 /// Make the thread that owns a window look at the list of events.
 pub fn nudge(h: isize) {
     unsafe {

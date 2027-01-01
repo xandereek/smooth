@@ -72,6 +72,14 @@ pub fn playing(song: &str, windows: &[(isize, &str)], active: isize) -> Option<i
     to_show(&all(true), active).or_else(|| to_show(&all(false), active))
 }
 
+/// The website that plays, by what the title of its window ends with. The name of the browser may stand behind it.
+pub fn site(title: &str) -> Option<&'static str> {
+    // The longer name first, or the other one would be found in it.
+    const SITES: [&str; 12] = ["YouTube Music", "YouTube", "Spotify", "Apple Music", "SoundCloud", "TIDAL", "Deezer", "Bandcamp", "Twitch", "Netflix", "Disney+", "Prime Video"];
+    let title = [" – ", " — ", " | "].iter().fold(title.to_owned(), |t, dash| t.replace(dash, " - "));
+    title.rsplit(" - ").take(2).find_map(|end| SITES.into_iter().find(|s| end.trim().eq_ignore_ascii_case(s)))
+}
+
 /// A click outside a menu only closes it, unless it asks for a different app's menu.
 pub fn switch_menu(open: Option<&str>, requested: Option<&str>) -> bool {
     matches!((open, requested), (Some(a), Some(b)) if a != b)
@@ -756,6 +764,14 @@ mod tests {
         assert_eq!([1, 2, 3].map(|active| playing("Northern Lights", &all, active)), [Some(2), Some(2), Some(3)]);
         assert_eq!([1, 3].map(|active| playing("In another tab", &all, active)), [Some(1), Some(3)]);
         assert_eq!((playing(" ", &all, 9), playing("Northern Lights", &[], 1)), (Some(1), None));
+    }
+    #[test]
+    fn the_website_that_plays() {
+        assert_eq!(site("Northern Lights - YouTube - Google Chrome"), Some("YouTube"));
+        assert_eq!(site("Northern Lights - YouTube Music"), Some("YouTube Music"));
+        assert_eq!(site("Northern Lights - song by The Quiet Hours | Spotify — Mozilla Firefox"), Some("Spotify"));
+        assert_eq!(site("Why YouTube is slow - A blog - Google Chrome"), None, "only where the site has its name");
+        assert_eq!(site(""), None);
     }
     #[test]
     fn whose_window() {

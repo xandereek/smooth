@@ -9,7 +9,7 @@ use smooth_core::{rect, Rect};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
@@ -634,6 +634,34 @@ pub fn lies_over(h: isize, ours: isize) -> bool {
     let top = WINDOW_EX_STYLE(unsafe { GetWindowLongW(hwnd(h), GWL_EXSTYLE) } as u32).contains(WS_EX_TOPMOST);
     top && !stays(h) && above(h, ours) && !game_running()
 }
+/// Does a window like this lie over the screen to darken it, and not to show something? `faint`: all of it is equally see-through.
+/// One that spares an OLED screen is black and takes no focus. What is see-through pixel by pixel may as well be the picture of
+/// a game that was made larger, and nobody would see ours below that.
+fn is_cover(ex: WINDOW_EX_STYLE, faint: bool) -> bool {
+    let black = ex.contains(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) && !ex.contains(WS_EX_LAYERED) && !ex.contains(WS_EX_NOREDIRECTIONBITMAP);
+    ex.contains(WS_EX_TOPMOST) && (black || click_through(ex) && faint)
+}
+/// The lowest cover of another program over this window, from one side of the screen to the other. It is there to hide what stays
+/// on the screen all day, so ours goes below it as the taskbar does.
+pub fn cover_over(ours: isize) -> Option<isize> {
+    let next = |w: &HWND| unsafe { GetWindow(*w, GW_HWNDNEXT).ok() };
+    let covers = |w: &HWND| unsafe {
+        let ex = WINDOW_EX_STYLE(GetWindowLongW(*w, GWL_EXSTYLE) as u32);
+        let (mut alpha, mut how, mut r, mut o) = (0, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0), RECT::default(), RECT::default());
+        let faint = ex.contains(WS_EX_LAYERED) && GetLayeredWindowAttributes(*w, None, Some(&mut alpha), Some(&mut how)).is_ok() && how.contains(LWA_ALPHA) && (1..255).contains(&alpha);
+        // What takes longer comes last.
+        if !is_cover(ex, faint) || !IsWindowVisible(*w).as_bool() || cloaked(*w) || pid(*w) == GetCurrentProcessId() {
+            return false;
+        }
+        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let known = GetWindowRect(*w, &mut r).is_ok() && GetWindowRect(hwnd(ours), &mut o).is_ok() && GetMonitorInfoW(MonitorFromWindow(hwnd(ours), MONITOR_DEFAULTTONEAREST), &mut i).as_bool();
+        let (m, meets) = (i.rcMonitor, r.left < o.right && o.left < r.right && r.top < o.bottom && o.top < r.bottom);
+        known && meets && (r.left <= m.left && r.right >= m.right || r.top <= m.top && r.bottom >= m.bottom)
+    };
+    let top = |w: &HWND| WINDOW_EX_STYLE(unsafe { GetWindowLongW(*w, GWL_EXSTYLE) } as u32).contains(WS_EX_TOPMOST);
+    // Hidden ones that are not topmost lie in between at times, so not only up to the first of these.
+    std::iter::successors(unsafe { GetTopWindow(None) }.ok(), next).take(1000).filter(top).filter(covers).last().map(id)
+}
 fn above(h: isize, other: isize) -> bool {
     let next = |w: &HWND| unsafe { GetWindow(*w, GW_HWNDNEXT).ok() };
     // The order can change while we walk through it.
@@ -674,6 +702,18 @@ pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> 
         seen(w).is_some_and(|q| q.left < r && q.right > l && q.top < b && q.bottom > t)
     }
 }
+/// The windows that show the desktop, from the bottom up. Explorer has icons and wallpaper in one, or on some versions of Windows
+/// in several, and which of them lies above changes as soon as another program shows a wallpaper there.
+pub fn desktop() -> Vec<isize> {
+    let theirs = |w: &HWND| unsafe { IsWindowVisible(*w) }.as_bool() && matches!(class(*w).as_str(), "Progman" | "WorkerW") && !cloaked(*w);
+    all().into_iter().rev().filter(theirs).map(id).collect()
+}
+/// Where a window can be seen on the desktop: `left, top, right, bottom`.
+pub fn place(h: isize) -> Option<(i32, i32, i32, i32)> {
+    let w = hwnd(h);
+    let there = unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() } && !cloaked(w);
+    seen(w).filter(|_| there).map(|r| (r.left, r.top, r.right, r.bottom))
+}
 /// Where a window is, without the invisible edges that are there to be grabbed.
 fn seen(w: HWND) -> Option<RECT> {
     let mut q = RECT::default();
@@ -683,6 +723,62 @@ fn seen(w: HWND) -> Option<RECT> {
         }
     }
     Some(q)
+}
+/// A window that can be seen.
+#[derive(Clone, Copy, Debug)]
+pub struct Layer {
+    pub hwnd: isize,
+    /// `left, top, right, bottom`, on the desktop.
+    pub place: (i32, i32, i32, i32),
+    /// It stays above all that are not like this.
+    pub topmost: bool,
+}
+/// What lies on that part of the desktop, from front to back, without our own windows and those one only looks through.
+pub fn layers((l, t, r, b): (i32, i32, i32, i32)) -> Vec<Layer> {
+    let layer = |w: HWND| {
+        let ex = WINDOW_EX_STYLE(unsafe { GetWindowLongW(w, GWL_EXSTYLE) } as u32);
+        let theirs = || unsafe { pid(w) != GetCurrentProcessId() } && !matches!(class(w).as_str(), "Progman" | "WorkerW");
+        let q = place(id(w)).filter(|_| !ex.contains(WS_EX_TRANSPARENT) && theirs() && !clear(w))?;
+        (q.0 < r && q.2 > l && q.1 < b && q.3 > t && q.2 > q.0 && q.3 > q.1).then(|| Layer { hwnd: id(w), place: q, topmost: ex.contains(WS_EX_TOPMOST) })
+    };
+    all().into_iter().filter_map(layer).collect()
+}
+/// It is there and cannot be seen, such as the overlay of a graphics card over the whole screen, or the taskbar that we have put away.
+/// A live picture of it would be black.
+fn clear(w: HWND) -> bool {
+    let (mut alpha, mut how) = (255, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    unsafe { GetLayeredWindowAttributes(w, None, Some(&mut alpha), Some(&mut how)) }.is_ok() && how.contains(LWA_ALPHA) && alpha == 0
+}
+/// How round Windows makes the corners of a window, at 100 %.
+pub fn corner(h: isize) -> f32 {
+    let w = hwnd(h);
+    unsafe {
+        let mut asked = DWMWCP_DEFAULT;
+        let _ = DwmGetWindowAttribute(w, DWMWA_WINDOW_CORNER_PREFERENCE, &mut asked as *mut _ as _, 4);
+        let framed = WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32).contains(WS_THICKFRAME);
+        rounded(asked, framed, IsZoomed(w).as_bool() || fullscreen(h).is_some())
+    }
+}
+/// `asked`: what the program wants. Windows 10 knows nothing of that, and has no round corners.
+fn rounded(asked: DWM_WINDOW_CORNER_PREFERENCE, framed: bool, filled: bool) -> f32 {
+    match asked {
+        _ if filled => 0.0,
+        DWMWCP_DONOTROUND => 0.0,
+        DWMWCP_ROUNDSMALL => 4.0,
+        DWMWCP_ROUND => 8.0,
+        _ if framed => 8.0,
+        _ => 0.0,
+    }
+}
+/// How wide a window is for its height, as its picture shows it, also while it is minimised. `own`: any window of ours.
+/// `None` for one that has never been open.
+pub fn shape(own: isize, h: isize) -> Option<f32> {
+    unsafe {
+        let id = DwmRegisterThumbnail(hwnd(own), hwnd(h)).ok()?;
+        let size = DwmQueryThumbnailSourceSize(id);
+        let _ = DwmUnregisterThumbnail(id);
+        size.ok().filter(|s| s.cx > 0 && s.cy > 0).map(|s| s.cx as f32 / s.cy as f32)
+    }
 }
 fn covers(r: RECT, q: RECT) -> bool {
     r.left <= q.left && r.top <= q.top && r.right >= q.right && r.bottom >= q.bottom
@@ -845,17 +941,35 @@ static BANNER: Mutex<(Option<Stood>, isize)> = Mutex::new((None, 0));
 /// Below every screen.
 const BELOW: i32 = 30000;
 
-/// The window all banners share. Its name depends on the language, and the notification centre belongs to the same
-/// program, but is narrower.
+/// The window all banners share. The notification centre and the lists of recent files belong to the same program, so its
+/// name tells. Should that be another one some day, there is its width, which mods of Windows may change.
 fn is_banner(h: HWND) -> bool {
     unsafe {
         let (mut r, mut p) = (RECT::default(), 0);
-        if class(h) != "Windows.UI.Core.CoreWindow" || GetWindowRect(h, &mut r).is_err() || !banner_wide(r.right - r.left, GetDpiForWindow(h)) {
+        if class(h) != "Windows.UI.Core.CoreWindow" {
+            return false;
+        }
+        let mut wide = || GetWindowRect(h, &mut r).is_ok() && banner_wide(r.right - r.left, GetDpiForWindow(h));
+        if !banner_names().contains(&title(id(h))) && !wide() {
             return false;
         }
         GetWindowThreadProcessId(h, Some(&mut p));
-        process_path(p).is_some_and(|e| file_stem(&e).eq_ignore_ascii_case("ShellExperienceHost"))
+        process_path(p).is_some_and(|e| ["ShellExperienceHost", "ShellHost"].iter().any(|n| file_stem(&e).eq_ignore_ascii_case(n)))
     }
+}
+/// "New notification" and "New notifications" in the language of Windows, from where Windows has them itself.
+fn banner_names() -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| unsafe {
+        let how = LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        let Ok(m) = LoadLibraryExW(w!("NotificationController.dll"), None, how) else { return vec![] };
+        let name = |n| {
+            let mut b = [0u16; 128];
+            LoadStringW(Some(m.into()), n, PWSTR(b.as_mut_ptr()), b.len() as i32);
+            text(&b)
+        };
+        [100, 101].map(name).into_iter().filter(|n| !n.is_empty()).collect()
+    })
 }
 fn banner_wide(w: i32, dpi: u32) -> bool {
     (w * 96 - 396 * dpi as i32).abs() <= 2 * 96
@@ -895,6 +1009,7 @@ thread_local! {
     static BANNERS: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
     static MOVED: Cell<Option<Instant>> = const { Cell::new(None) };
     static SHOWN: Cell<Option<Instant>> = const { Cell::new(None) };
+    static EARLY: Cell<Option<(HWINEVENTHOOK, Instant)>> = const { Cell::new(None) };
 }
 
 /// Watch for what the shell hook does not report. Runs on its own thread; costs nothing while nothing happens.
@@ -918,6 +1033,14 @@ pub fn watch(post: Post<Change>) {
                 }
                 MOVED.set(Some(now));
                 Change::Moved
+            }
+            EVENT_OBJECT_CREATE => {
+                if matches!(class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+                    crate::taskbar::meet();
+                } else if EARLY.get().is_some_and(|(_, since)| since.elapsed() > Duration::from_secs(30)) && crate::taskbar::main_bar() != 0 {
+                    let _ = unsafe { UnhookWinEvent(EARLY.take().unwrap().0) };
+                }
+                return;
             }
             EVENT_OBJECT_SHOW => {
                 match class(h).as_str() {
@@ -992,6 +1115,13 @@ pub fn watch(post: Post<Change>) {
         ] {
             SetWinEventHook(a, b, None, Some(hook), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
+        // Started before Explorer. Everything that is made is told of then, and there is much of that, so not for ever.
+        if crate::taskbar::main_bar() == 0 {
+            let e = EVENT_OBJECT_CREATE;
+            EARLY.set(Some((SetWinEventHook(e, e, None, Some(hook), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS), Instant::now())));
+        }
+        // What came before anybody listened.
+        crate::taskbar::cover();
         follow(GetForegroundWindow());
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
@@ -1034,10 +1164,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn corners_as_windows_rounds_them() {
+        assert_eq!((rounded(DWMWCP_DEFAULT, true, false), rounded(DWMWCP_DEFAULT, false, false)), (8.0, 0.0));
+        assert_eq!((rounded(DWMWCP_ROUND, false, false), rounded(DWMWCP_ROUNDSMALL, true, false), rounded(DWMWCP_DONOTROUND, true, false)), (8.0, 4.0, 0.0));
+        assert_eq!(rounded(DWMWCP_ROUND, true, true), 0.0, "it goes to the edges of the screen");
+    }
+    #[test]
     fn a_banner_is_wider_than_the_notification_centre() {
         // As measured at 175 %.
         assert!(banner_wide(693, 168) && !banner_wide(630, 168) && !banner_wide(1, 168));
         assert!(banner_wide(396, 96) && banner_wide(495, 120) && !banner_wide(360, 96));
+    }
+    #[test]
+    fn windows_tells_the_names_of_its_banner() {
+        assert_eq!(banner_names().len(), 2, "{:?}", banner_names());
     }
     #[test]
     fn the_next_screen_goes_round() {
@@ -1162,6 +1302,15 @@ mod tests {
         assert!(!overlay_style(WS_EX_TOOLWINDOW | WS_EX_TOPMOST), "some players show a film in one");
         assert!(!overlay_style(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_APPWINDOW));
         assert!(!overlay_style(WS_EX_TOPMOST));
+    }
+    #[test]
+    fn a_cover_is_told_from_a_game_and_an_overlay() {
+        let aegis = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        assert!(is_cover(aegis, false));
+        assert!(is_cover(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT, true), "darkens evenly, and clicks go through");
+        assert!(!is_cover(aegis | WS_EX_LAYERED | WS_EX_TRANSPARENT, false), "a game made larger");
+        assert!(!is_cover(WS_EX_TOPMOST, false) && !is_cover(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, false), "a game, a film");
+        assert!(!is_cover(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, false));
     }
     #[test]
     fn shell_overlay_identifies_windows_start_and_excludes_desktop_and_apps() {

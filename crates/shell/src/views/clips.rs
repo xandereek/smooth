@@ -22,7 +22,7 @@ const CELL: f32 = 138.0;
 pub const PAGE: usize = 6;
 
 pub fn size(ctx: Ctx) -> (f32, f32) {
-    (800.0f32.min(ctx.w - 24.0), (PAD + TOP + 12.0 + LIST + 12.0 + 20.0 + PAD).min(ctx.h - 24.0))
+    (800.0f32.min(ctx.w - 24.0), (PAD + TOP + 12.0 + LIST + PAD).min(ctx.h - 24.0))
 }
 fn grid(st: &State) -> bool {
     st.sort == Sort::Pictures
@@ -41,37 +41,14 @@ pub fn draw(ui: &mut Ui) {
         let b = top.cut_left(TOP);
         top.cut_left(10.0);
         // The shape of the field it stands next to.
-        ui.plate(b, 14.0, c.well);
+        ui.plate(b, b.h / 2.0, c.well);
         ui.p.icon(g::DELETE, b, 16.0, c.dim);
         let clear = tr("Clear everything");
         // Without words on it, it says them when pointed at.
-        ui.spot(b, clear, 14.0, Act::StashClear).tip = Some(clear.to_string());
+        ui.spot(b, clear, b.h / 2.0, Act::StashClear).tip = Some(clear.to_string());
     }
     ui.field(top, Field::Clips, tr("Search what you copied"), Some(g::SEARCH), 15.0);
     a.cut_top(12.0);
-
-    let mut foot = a.cut_bottom(20.0);
-    a.cut_bottom(12.0);
-    let n = plural(st.clips.len() as u64, "item", "items");
-    let w = ui.p.measure(&n, 11.5, 400) + 4.0;
-    ui.right(&n, foot.cut_right(w), 11.5, 400, c.faint);
-    // With something typed, the space belongs to the search.
-    let space = (!st.peek && st.draft(Field::Clips).is_empty()).then(|| (tr("Space"), tr("Enlarge")));
-    for (key, what) in [("Enter", tr("Paste")), ("Shift + Enter", "Plain"), ("Ctrl + Enter", tr("Only copy"))].into_iter().chain(space).chain([
-        ("Ctrl + P", tr("Keep")),
-        ("Del", tr("Delete")),
-        ("Esc", if st.peek { tr("Back") } else { tr("Close") }),
-    ]) {
-        if foot.w < ui.p.measure(key, 11.0, 600) + ui.p.measure(what, 11.5, 400) + 19.0 {
-            break;
-        }
-        let k = foot.cut_left(ui.p.measure(key, 11.0, 600) + 12.0);
-        ui.plate(k, 6.0, c.track);
-        ui.center(key, k, 11.0, 600, c.dim);
-        foot.cut_left(7.0);
-        let w = ui.p.measure(what, 11.5, 400) + 18.0;
-        ui.text(what, foot.cut_left(w), 11.5, 400, c.faint);
-    }
 
     if st.clips.is_empty() {
         if !st.draft(Field::Clips).trim().is_empty() {
@@ -131,7 +108,7 @@ pub fn body(ui: &mut Ui) {
     let mut chosen = None;
     for (n, id) in st.clips.iter().enumerate() {
         if pins > 0 && (n == 0 || n == pins) {
-            ui.text(if n == 0 { tr("Kept") } else { tr("Recent") }, a.cut_top(HEAD).inset(6.0, 0.0), 12.0, 600, c.faint);
+            ui.text(if n == 0 { tr("Kept") } else { tr("Recent") }, a.cut_top(HEAD).inset(8.0, 0.0), 12.5, 600, c.dim);
         }
         let r = a.cut_top(ROW);
         if let Some(i) = st.stash.get(*id) {
@@ -163,7 +140,7 @@ fn actions(ui: &mut Ui, i: &StashItem, q: Rect) {
 fn choice(ui: &mut Ui, i: &StashItem, q: Rect, radius: f32, n: usize) {
     let on = n == ui.st.selected;
     if on {
-        ui.out.ring = Some((q, radius));
+        (ui.out.ring, ui.out.plate) = (Some((q, radius)), true);
     }
     let label = format!("{}, {}", title(i), ago(ui.st, i.at));
     let s = ui.spot(q, &label, radius, Act::Paste(i.id));
@@ -278,7 +255,7 @@ pub fn tile(ui: &Ui, i: &StashItem, r: Rect, radius: f32) {
         }
         StashKind::Image(_) => g::PICTURE,
     };
-    ui.plate(r, radius, c.track);
+    ui.flat(r, radius, c.track);
     ui.p.icon(sign, r, (r.h * 0.4).min(22.0), c.dim);
 }
 
@@ -455,6 +432,8 @@ fn framed(ui: &Ui, b: &smooth_compose::Bitmap, a: Rect) {
 const SHOT_W: f32 = 380.0;
 const SHOT_PAD: f32 = 10.0;
 const SHOT_FOOT: f32 = 40.0;
+/// The panel around it is rounder by the room between them.
+const SHOT_ROUND: f32 = 24.0;
 
 fn shot_item(st: &State) -> Option<&StashItem> {
     st.stash.get(st.shot?.id)
@@ -471,14 +450,14 @@ pub fn shot(ui: &mut Ui) {
     let mut a = ui.p.area().inset(SHOT_PAD, SHOT_PAD);
     let mut foot = a.cut_bottom(SHOT_FOOT);
     a.cut_bottom(8.0);
-    ui.plate(a, 18.0, c.well);
+    ui.flat(a, SHOT_ROUND, c.well);
     if let Some(b) = st.icon(&format!("{BIG}{p}")) {
         let (w, h) = (b.w as f32, b.h as f32);
         let k = (a.w / w).min(a.h / h).min(2.0);
         let r = a.center(w * k, h * k);
-        ui.p.image(&b, r, if r.h > a.h - 2.0 && r.w > a.w - 2.0 { 18.0 } else { 6.0 }, 1.0);
+        ui.p.image(&b, r, if r.h > a.h - 2.0 && r.w > a.w - 2.0 { SHOT_ROUND } else { 6.0 }, 1.0);
     }
-    let s = ui.spot(a, &pair(tr("Screenshot"), tr("Draw on it")), 18.0, Act::Edit(p.into()));
+    let s = ui.spot(a, &pair(tr("Screenshot"), tr("Draw on it")), SHOT_ROUND, Act::Edit(p.into()));
     s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
     s.take = Some(i.id);
     // Light over it would only dull the picture.

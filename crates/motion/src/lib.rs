@@ -96,6 +96,13 @@ impl Animated {
     pub fn value(&self, now: Instant) -> f32 {
         self.at(now).0
     }
+    /// How much is still missing, to the last bit: `at` calls it a day a little earlier.
+    fn short(&self, now: Instant) -> f32 {
+        if self.instant {
+            return 0.0;
+        }
+        self.spring.sample(self.from, self.velocity, self.target, now.saturating_duration_since(self.start).as_secs_f32()).0 - self.target
+    }
     /// How long until it is within `eps` of its target and stays there.
     pub fn left(&self, now: Instant, eps: f32) -> Duration {
         if self.settled(now) {
@@ -113,6 +120,10 @@ impl Animated {
     pub fn set(&mut self, value: f32) {
         *self = Self { target: value, from: value, velocity: 0.0, instant: true, ..*self };
     }
+    /// Head for `target` from where it is, but with that speed.
+    pub fn throw(&mut self, now: Instant, target: f32, spring: Spring, speed: f32) {
+        *self = Self { spring, from: self.value(now), velocity: speed, target, start: now, instant: false };
+    }
     /// Head for `target`, keeping position and velocity. Returns the starting velocity.
     pub fn go(&mut self, now: Instant, target: f32, spring: Option<Spring>) -> f32 {
         let Some(spring) = spring else {
@@ -122,6 +133,70 @@ impl Animated {
         let (x, v) = self.at(now);
         *self = Self { spring, from: x, velocity: v, target, start: now, instant: (x - target).abs() < 1e-4 && v.abs() < 1e-3 };
         v
+    }
+}
+
+/// How many pushes of a [`Flow`] can be under way at once.
+pub const PUSHES: usize = 24;
+
+/// A place that is pushed on again and again, as a list is by the wheel. Every push is a spring of its own that starts from
+/// rest, and the place is the sum of them. Springs add up: the sum moves exactly as one spring would that is given a new
+/// target each time. But nobody has to know where it is and how fast it moves when the next push comes. Whoever takes over
+/// a running movement has to guess that, and is wrong by the frame or two the news takes to the compositor: the faster the
+/// list, the larger the jolt.
+#[derive(Clone, Debug)]
+pub struct Flow {
+    pushes: [Animated; PUSHES],
+}
+
+/// One push, as the compositor has to run it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Push {
+    pub slot: usize,
+    pub from: f32,
+    pub to: f32,
+    pub spring: Spring,
+    pub speed: f32,
+}
+
+impl Flow {
+    pub fn new(value: f32) -> Self {
+        let mut pushes = [Animated::new(0.0); PUSHES];
+        pushes[0].set(value);
+        Self { pushes }
+    }
+    /// Where it comes to rest.
+    pub fn target(&self) -> f32 {
+        self.pushes.iter().map(|p| p.target).sum()
+    }
+    pub fn value(&self, now: Instant) -> f32 {
+        self.pushes.iter().map(|p| p.target + p.short(now)).sum()
+    }
+    pub fn settled(&self, now: Instant) -> bool {
+        self.pushes.iter().all(|p| p.settled(now))
+    }
+    /// Go on by so much, on top of what is under way. `speed`: what this push sets out with.
+    pub fn push(&mut self, now: Instant, by: f32, spring: Spring, speed: f32) -> Push {
+        // One that has arrived, or the one that is closest to it.
+        let off = |p: &Animated| p.short(now).abs();
+        let slot = (0..PUSHES).min_by(|a, b| off(&self.pushes[*a]).total_cmp(&off(&self.pushes[*b]))).unwrap_or(0);
+        let from = self.pushes[slot].target;
+        let to = from + by;
+        self.pushes[slot] = Animated { spring, from, velocity: speed, target: to, start: now, instant: false };
+        Push { slot, from, to, spring, speed }
+    }
+    /// Be there at once. Returns the numbers that have to be put in their place.
+    pub fn set(&mut self, now: Instant, value: f32) -> Vec<(usize, f32)> {
+        let by = value - self.target();
+        let mut out = vec![];
+        for (i, p) in self.pushes.iter_mut().enumerate() {
+            if i == 0 || !p.settled(now) {
+                let to = p.target + if i == 0 { by } else { 0.0 };
+                p.set(to);
+                out.push((i, to));
+            }
+        }
+        out
     }
 }
 
@@ -173,15 +248,40 @@ impl Motion {
     }
     /// The pill growing into a panel, an island opening.
     pub fn panel(&self) -> Option<Spring> {
-        self.spring(15.0, 0.78)
+        self.spring(18.0, 0.85)
     }
+    /// How fast something at rest sets out, as a part of the way for each turn of its spring. A spring that starts from a
+    /// standstill is late by the time it takes to get going; with this most of the way is behind it when the eye arrives, and
+    /// it slows down from there, as the panels of Windows do.
+    pub const KICK: f32 = 0.75;
     /// Shrinking back never overshoots: a bounce on the way out reads as a glitch.
     pub fn retreat(&self) -> Option<Spring> {
-        self.spring(19.0, 1.0)
+        self.spring(21.0, 1.0)
     }
     /// Selection rings, dragged things finding their place, icon magnification.
     pub fn follow(&self) -> Option<Spring> {
         self.spring(22.0, 0.82)
+    }
+    /// A list under the wheel. It never runs over its end, sets out softly, and one notch flows into the next.
+    pub fn wheel(&self) -> Option<Spring> {
+        self.spring(24.0, 1.0)
+    }
+    /// The same under two fingers: only as much as it takes to fill the frames between two reports of a touchpad, which are
+    /// fewer than those of a fast screen.
+    pub fn glide(&self) -> Option<Spring> {
+        self.spring(85.0, 1.0).map(|s| Spring::new(s.omega.max(85.0), 1.0))
+    }
+    /// One song giving way to the next: a card pushed aside, with hardly a swing at the end.
+    pub fn song(&self) -> Option<Spring> {
+        self.spring(15.5, 0.86)
+    }
+    /// The next part of it follows this much later.
+    pub fn trail(&self) -> Duration {
+        self.time(35.0)
+    }
+    /// The cover grows when the music goes on, and sinks back when it stops.
+    pub fn beat(&self) -> Option<Spring> {
+        self.spring(17.0, 0.56)
     }
     /// One line of a song giving way to the next: slow enough to be seen, done long before the one after it.
     pub fn verse(&self) -> (Option<Spring>, Duration) {
@@ -196,6 +296,11 @@ impl Motion {
     pub fn popover(&self) -> Duration {
         self.time(140.0)
     }
+    /// What shows a value comes up to it when its panel opens, and how long it waits for that. `down`: how far below the top
+    /// of the panel it is, 0–1.
+    pub fn rise(&self, down: f32) -> (Option<Spring>, Duration) {
+        (self.spring(11.5, 0.9), self.time(60.0 + 110.0 * down.clamp(0.0, 1.0)))
+    }
     /// Coming over the edge of the screen. `near` is 1 at the pointer and falls to 0 far from it:
     /// what is close swings the most, so the bar looks fullest where the pointer is.
     pub fn emerge(&self, near: f32) -> Option<Spring> {
@@ -204,6 +309,14 @@ impl Motion {
     /// Going back over it.
     pub fn sink(&self) -> Option<Spring> {
         self.spring(18.0, 1.0)
+    }
+    /// Something that was thrown away. It keeps the speed of the hand for a while instead of rushing off.
+    pub fn fling(&self) -> Option<Spring> {
+        self.spring(12.0, 1.0)
+    }
+    /// A covered window on its way out to the side, and over the others back into its place.
+    pub fn shuffle(&self) -> Option<(Spring, Spring)> {
+        self.spring(48.0, 1.0).zip(self.spring(38.0, 0.95))
     }
     /// The run-up before that: how fast it sets out the other way, as a part of the whole way each second. With the spring it
     /// gets faster, so it goes equally far back at any speed. What is close to the pointer goes further, and nothing where
@@ -239,6 +352,10 @@ impl Motion {
     pub fn bloom(&self) -> Duration {
         self.time(420.0)
     }
+    /// The light at the edge of the screen, coming and going.
+    pub fn glow(&self) -> Duration {
+        self.time(720.0)
+    }
     /// A picture on its way across the screen; not at all for those who like it calm.
     pub fn flight(&self) -> Duration {
         if self.style == Style::Calm {
@@ -246,6 +363,10 @@ impl Motion {
         } else {
             self.time(560.0)
         }
+    }
+    /// The light under the pointer going from one place to the next: seen to move, but there before the hand has stopped.
+    pub fn hover(&self) -> Option<Spring> {
+        self.spring(62.0, 1.0)
     }
     /// Hover and press feedback drawn by the app itself.
     pub fn feedback(&self) -> Option<Spring> {
@@ -256,6 +377,72 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pushes_add_up_to_one_spring_that_changes_its_mind() {
+        let (s, start) = (Spring::new(24.0, 1.0), Instant::now());
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let (mut flow, mut one) = (Flow::new(0.0), Animated::new(0.0));
+        let mut to = 0.0;
+        for ms in 0..900 {
+            // Down, faster and faster, then some of it back up.
+            if let Some(by) = [(0, 92.0), (120, 92.0), (170, 92.0), (200, 184.0), (260, -92.0), (300, -92.0)].iter().find(|p| p.0 == ms).map(|p| p.1) {
+                to += by;
+                flow.push(at(ms), by, s, 0.0);
+                one.go(at(ms), to, Some(s));
+            }
+            assert!((flow.value(at(ms)) - one.value(at(ms))).abs() < 1.0, "at {ms} ms: {} and {}", flow.value(at(ms)), one.value(at(ms)));
+        }
+        assert_eq!(flow.target(), to);
+    }
+
+    #[test]
+    fn a_push_never_moves_what_is_there_already() {
+        let (s, start) = (Spring::new(24.0, 1.0), Instant::now());
+        let mut flow = Flow::new(40.0);
+        // Many more than there is room for, as from a wheel that spins freely.
+        for i in 0..200 {
+            let now = start + Duration::from_millis(i * 14);
+            let before = flow.value(now);
+            flow.push(now, 30.0, s, 0.0);
+            assert!((flow.value(now) - before).abs() < 0.5, "push {i} made it jump by {}", flow.value(now) - before);
+        }
+        assert_eq!(flow.target(), 40.0 + 200.0 * 30.0);
+    }
+
+    #[test]
+    fn a_panel_is_there_at_once_and_does_not_swing_far() {
+        let s = Motion::default().panel().unwrap();
+        let at = |ms: f32| s.sample(0.0, Motion::KICK * s.omega, 1.0, ms / 1000.0).0;
+        assert!(at(8.0) > 0.08 && at(50.0) > 0.5 && at(130.0) > 0.9, "{} {} {}", at(8.0), at(50.0), at(130.0));
+        assert!((0..100).all(|i| at(i as f32 * 10.0) < 1.02));
+    }
+    #[test]
+    fn a_list_stays_between_its_ends() {
+        let (s, start) = (Spring::new(24.0, 1.0), Instant::now());
+        let (mut flow, mut to, end) = (Flow::new(0.0), 0.0f32, 300.0);
+        for ms in 0..2000u64 {
+            let now = start + Duration::from_millis(ms);
+            if ms % 40 == 0 && ms < 1000 {
+                let next = (to + if ms % 400 < 240 { 92.0 } else { -92.0 }).clamp(0.0, end);
+                flow.push(now, next - to, s, 0.0);
+                to = next;
+            }
+            assert!((-0.2..=end + 0.2).contains(&flow.value(now)), "{} at {ms} ms", flow.value(now));
+        }
+    }
+
+    #[test]
+    fn a_place_can_be_taken_at_once() {
+        let (s, now) = (Spring::new(24.0, 1.0), Instant::now());
+        let mut flow = Flow::new(10.0);
+        flow.push(now, 50.0, s, 0.0);
+        flow.push(now, 50.0, s, 0.0);
+        flow.set(now, 7.0);
+        assert_eq!((flow.value(now), flow.target()), (7.0, 7.0));
+        assert!(flow.settled(now));
+        assert_eq!(flow.set(now, 9.0).len(), 1, "what lies still needs no attention");
+    }
 
     #[test]
     fn arrives_and_overshoots_as_configured() {
@@ -336,6 +523,15 @@ mod tests {
         let mut a = Animated::new(0.0);
         a.go(Instant::now(), 5.0, m.panel());
         assert_eq!(a.value(Instant::now()), 5.0);
+    }
+
+    #[test]
+    fn what_shows_a_value_grows_from_top_to_bottom_and_soon() {
+        let m = Motion::default();
+        let (on, first) = m.rise(0.0);
+        assert!(first < m.rise(1.0).1 && m.rise(1.0) == m.rise(7.0));
+        assert!(on.unwrap().settle(0.02) < 0.45);
+        assert_eq!(Motion { reduced: true, ..m }.rise(1.0), (None, Duration::ZERO));
     }
 
     #[test]

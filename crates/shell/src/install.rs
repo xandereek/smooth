@@ -4,7 +4,7 @@ use crate::win::{call, Call};
 use smooth_core::i18n::{pair, tr};
 use smooth_core::store::write_atomic;
 use smooth_core::APP;
-use smooth_platform::{apps, taskbar, util};
+use smooth_platform::{apps, logon, taskbar, util};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -36,24 +36,79 @@ fn starts(entry: &str) -> bool {
     let there = |p: &str| Path::new(p).is_file();
     there(&smooth_core::removal::split(entry, there).0)
 }
-pub fn autostart() -> bool {
-    let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
-    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| starts(&e))
+/// Is it a program of its Run key that Explorer will start?
+fn by_run() -> bool {
+    !switched_off() && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| starts(&e))
 }
-/// The copy that was to start with Windows is gone or lies elsewhere now: then it is this one. Another copy that is
-/// still there was chosen, and stays.
-pub fn mend_autostart() {
-    if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| !starts(&e)) {
-        let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()));
+fn switched_off() -> bool {
+    util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0))
+}
+fn by_task() -> bool {
+    logon::read(&logon::name(APP)).is_some_and(|t| t.on && Path::new(&t.program).is_file())
+}
+/// Waits for the task scheduler.
+pub fn autostart() -> bool {
+    by_task() || by_run()
+}
+
+/// What to do about starting with Windows when the program has started.
+#[derive(Debug, PartialEq)]
+enum Mend {
+    Nothing,
+    /// From now on this copy, in the best way there is.
+    Here,
+    /// Only the task.
+    Once,
+}
+/// `run` and `task`: the program that each of them starts, and whether nobody has switched it off. A copy that is gone or lies elsewhere
+/// now is replaced by this one. Another copy that is still there was chosen, and stays. What is switched off stays off.
+fn mend(run: Option<(&Path, bool)>, task: Option<(&Path, bool)>, here: &Path, there: impl Fn(&Path) -> bool) -> Mend {
+    match (run, task) {
+        (Some((_, true)), Some((t, true))) if there(t) => Mend::Once,
+        (Some((p, true)), _) if p == here || !there(p) => Mend::Here,
+        (None, Some((p, true))) if !there(p) => Mend::Here,
+        _ => Mend::Nothing,
     }
 }
-pub fn set_autostart(on: bool) -> Done {
+/// Who came with the Run key of an earlier version moves on to the task. Waits for the task scheduler.
+pub fn mend_autostart() {
+    let run = util::reg_text(HKEY_CURRENT_USER, RUN, APP).map(|e| PathBuf::from(smooth_core::removal::split(&e, |p| Path::new(p).is_file()).0));
+    let task = logon::read(&logon::name(APP));
+    let what = mend(run.as_deref().map(|p| (p, !switched_off())), task.as_ref().map(|t| (Path::new(&t.program), t.on)), &exe(), Path::is_file);
+    match what {
+        Mend::Nothing => {}
+        Mend::Here => _ = start_with_windows(&exe()),
+        Mend::Once => util::reg_delete(HKEY_CURRENT_USER, RUN, APP),
+    }
+}
+/// The task, or the Run key where there cannot be one. Never both, or Smooth would start twice.
+fn start_with_windows(exe: &Path) -> Done {
     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
-    if on {
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
-    } else {
+    if logon::write(&logon::name(APP), &exe.to_string_lossy(), tr("Start with Windows")).is_ok() || by_task() {
         util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
-        Ok(())
+        return Ok(());
+    }
+    util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe.display()))
+}
+pub fn set_autostart(on: bool) -> Done {
+    if on {
+        return start_with_windows(&exe());
+    }
+    let task = logon::name(APP);
+    if logon::read(&task).is_some() {
+        logon::remove(&task)?;
+    }
+    for key in [RUN, APPROVED] {
+        util::reg_delete(HKEY_CURRENT_USER, key, APP);
+    }
+    Ok(())
+}
+/// For `--autostart`: what starts Smooth now.
+pub fn how_it_starts() -> &'static str {
+    match () {
+        _ if by_task() => "on: a task starts it at sign-in",
+        _ if by_run() => "on: the Run key starts it, some time after sign-in",
+        _ => "off",
     }
 }
 
@@ -115,8 +170,8 @@ pub fn install() -> Done {
     }
     if from != to {
         // From now on Windows starts the installed copy, not the downloaded one.
-        if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
-            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
+        if autostart() {
+            start_with_windows(&to)?;
         }
         let spawn = |flags: u32| Command::new(&to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(flags).spawn();
         let base = CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0;
@@ -146,13 +201,15 @@ pub fn uninstall() -> Done {
     call(Call::Quit);
     std::thread::sleep(Duration::from_millis(1500));
     taskbar::restore();
+    smooth_platform::deskicons::restore();
     if claude_undo().is_ok() {
         // Both were only there to give the status line back.
         for f in [earlier_line(), before_us(&claude_settings())] {
             let _ = std::fs::remove_file(f);
         }
     }
-    set_autostart(false)?;
+    // A task that stays has nothing left to start.
+    let _ = set_autostart(false);
     let _ = std::fs::remove_file(shortcut());
     crate::update::clean_beside(&to);
     util::reg_delete_tree(HKEY_CURRENT_USER, REMOVE);
@@ -328,7 +385,7 @@ pub fn claude_line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{copy, starts};
+    use super::{copy, mend, starts, Mend};
     use std::path::Path;
 
     #[test]
@@ -338,6 +395,22 @@ mod tests {
         for gone in [format!("\"{here}.gone.exe\""), String::new(), r#""C:\Nowhere\smooth.exe"#.into()] {
             assert!(!starts(&gone), "{gone}");
         }
+    }
+    #[test]
+    fn one_thing_starts_it_and_what_is_off_stays_off() {
+        let [here, other, gone] = ["here", "other", "gone"].map(Path::new);
+        let m = |run, task| mend(run, task, here, |p| p != gone);
+        assert_eq!(m(None, None), Mend::Nothing, "nobody asked for it");
+        // The Run key of an earlier version, or of one that was moved.
+        assert_eq!([here, gone, other].map(|p| m(Some((p, true)), None)), [Mend::Here, Mend::Here, Mend::Nothing]);
+        assert_eq!([here, gone, other].map(|p| m(None, Some((p, true)))), [Mend::Nothing, Mend::Here, Mend::Nothing]);
+        // Switched off in Task Manager, or in the task scheduler.
+        assert_eq!([here, gone].map(|p| m(Some((p, false)), None)), [Mend::Nothing, Mend::Nothing]);
+        assert_eq!([here, gone].map(|p| m(None, Some((p, false)))), [Mend::Nothing, Mend::Nothing]);
+        // Both, as after an earlier version was used in between.
+        assert_eq!(m(Some((here, true)), Some((here, true))), Mend::Once);
+        assert_eq!(m(Some((here, true)), Some((gone, true))), Mend::Here);
+        assert_eq!(m(Some((here, false)), Some((here, true))), Mend::Nothing, "only the task does anything");
     }
     #[test]
     fn knows_which_copy_a_status_line_runs() {

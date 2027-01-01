@@ -10,9 +10,9 @@ use std::time::Duration;
 /// They take one or two seconds.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// Seconds between two questions, and the age at which numbers are worth a new one, while somebody looks at all of them.
-const AGAIN: i64 = 600;
+const AGAIN: i64 = 90;
 /// The same while they are only on the bar.
-const WATCH: i64 = 1800;
+const WATCH: i64 = 600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
@@ -239,12 +239,12 @@ mod tests {
         let due = |at, outcome, seen, by| Memory { at, outcome, plan: None }.due(5000, seen, by);
         assert!(due(None, Outcome::None, None, Audience::Bar) && due(None, Outcome::None, Some(4000), Audience::Panel));
         assert!(!due(None, Outcome::None, None, Audience::Nobody), "nobody sees it");
-        assert!(!due(None, Outcome::None, Some(4500), Audience::Panel), "somebody else has just told");
+        assert!(!due(None, Outcome::None, Some(4950), Audience::Panel), "somebody else has just told");
         // A failure waits as long as an answer does.
         for o in [Outcome::Limits, Outcome::Missing, Outcome::Silent, Outcome::Nothing] {
-            assert!(!due(Some(4500), o, None, Audience::Panel) && due(Some(4400), o, None, Audience::Panel), "{o:?}");
+            assert!(!due(Some(4950), o, None, Audience::Panel) && due(Some(4900), o, None, Audience::Panel), "{o:?}");
         }
-        assert!(due(Some(3200), Outcome::Limits, None, Audience::Bar) && !due(Some(3201), Outcome::Limits, None, Audience::Bar), "every half hour on the bar");
+        assert!(due(Some(4400), Outcome::Limits, None, Audience::Bar) && !due(Some(4401), Outcome::Limits, None, Audience::Bar), "every ten minutes on the bar");
         assert!(due(Some(9000), Outcome::Limits, Some(9000), Audience::Panel), "the clock was set back");
         assert!(!due(Some(0), Outcome::Spent, None, Audience::Panel), "never again");
     }

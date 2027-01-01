@@ -1,8 +1,10 @@
 //! The graphics cards, by the counters Windows keeps for those of every maker.
 use crate::counters::Counters;
-use smooth_core::gpu::{engine, memory_of, Choice, Engines, Load};
-use windows::core::GUID;
+use smooth_core::gpu::{engine, memory_of, At, Choice, Engines, Load};
+use windows::core::{GUID, HSTRING};
 use windows::Wdk::Graphics::Direct3D::*;
+use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows::Win32::Devices::Properties::DEVPKEY_Device_PowerData;
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Dxgi::*;
 
@@ -25,12 +27,35 @@ pub struct Gpu {
     pub total: u64,
     /// Not every one tells it.
     pub celsius: Option<f32>,
+    pub at: At,
 }
 
 struct Card {
     name: String,
     dedicated: u64,
     shared: u64,
+    /// What the device manager knows it by.
+    node: Option<u32>,
+}
+/// The device with these numbers, if there is only one like it.
+fn node(d: &DXGI_ADAPTER_DESC1) -> Option<u32> {
+    let id = format!("PCI\\VEN_{:04X}&DEV_{:04X}&SUBSYS_{:08X}", d.VendorId, d.DeviceId, d.SubSysId);
+    let (class, flags) = (HSTRING::from(format!("{{{GUID_DEVCLASS_DISPLAY:?}}}")), CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT);
+    let (mut n, mut found) = (0, 0);
+    unsafe {
+        (CM_Get_Device_ID_List_SizeW(&mut n, &class, flags) == CR_SUCCESS).then_some(())?;
+        let mut all = vec![0u16; n as usize];
+        (CM_Get_Device_ID_ListW(&class, &mut all, flags) == CR_SUCCESS).then_some(())?;
+        let names: Vec<_> = all.split(|c| *c == 0).map(String::from_utf16_lossy).filter(|s| s.to_uppercase().starts_with(&id)).collect();
+        let [one] = &names[..] else { return None };
+        (CM_Locate_DevNodeW(&mut found, &HSTRING::from(one), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS).then_some(found)
+    }
+}
+/// Whether Windows has taken the power from it. Asking that does not wake it up.
+fn off(node: u32) -> bool {
+    let data = crate::drives::property(|kind, b, n| unsafe { CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_PowerData, kind, b, n, 0) }.into());
+    // The second number of CM_POWER_DATA, where D3 is the fourth state.
+    data.and_then(|d| Some(u32::from_le_bytes(d.get(4..8)?.try_into().ok()?))) == Some(4)
 }
 fn luid(id: u64) -> LUID {
     LUID { HighPart: (id >> 32) as i32, LowPart: id as u32 }
@@ -49,6 +74,7 @@ fn cards() -> Vec<(u64, Card)> {
                         name: crate::util::text(&d.Description).replace("(R)", "").replace("(TM)", "").trim().into(),
                         dedicated: d.DedicatedVideoMemory as u64,
                         shared: d.SharedSystemMemory as u64,
+                        node: node(&d),
                     },
                 )
             })
@@ -120,7 +146,11 @@ impl Cards {
         all.into_iter()
             .map(|(id, c, (_, own, shared), load)| {
                 let (used, total) = if c.dedicated >= OWN { (*own, c.dedicated) } else { (own + shared, c.dedicated + c.shared) };
-                Gpu { id, name: c.name.clone(), load, used, total, celsius: (celsius && Some(id) == self.shown).then(|| self::celsius(id)).flatten() }
+                let sleeps = self.choice.sleeps(id);
+                // Nobody asks one that may be off.
+                let warm = celsius && (Some(id) == self.shown || !sleeps);
+                let at = At::of(sleeps, sleeps && c.node.is_some_and(off));
+                Gpu { id, name: c.name.clone(), load, used, total, celsius: warm.then(|| self::celsius(id)).flatten(), at }
             })
             .collect()
     }
@@ -145,6 +175,14 @@ mod tests {
             let v = c.sample(false, "");
             println!("{v:?}");
             assert!(v.iter().any(|g| g.load > 0.0));
+        }
+    }
+    #[test]
+    #[ignore = "asks this computer"]
+    fn every_card_is_a_device() {
+        for (_, c) in cards() {
+            println!("{}: {:?}, off {:?}", c.name, c.node, c.node.map(off));
+            assert!(c.node.is_some());
         }
     }
     #[test]

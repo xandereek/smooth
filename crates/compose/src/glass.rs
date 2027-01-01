@@ -4,7 +4,8 @@
 //! compositor, and everything else is an expression of them, so no part can lag behind another.
 use crate::effect::Effect;
 use crate::gfx::Gfx;
-use smooth_motion::{Animated, Spring};
+use crate::neck::{Mouth, Neck};
+use smooth_motion::{Animated, Motion, Spring};
 use smooth_shapes::color::{Color, Palette};
 use smooth_shapes::{rect, Rect};
 use std::cell::{Cell, RefCell};
@@ -42,7 +43,7 @@ pub enum Backdrop {
 pub struct GlassStyle {
     pub backdrop: Backdrop,
     /// None at all, if nobody wants one.
-    shadow: Option<CompositionNineGridBrush>,
+    shadow: Option<[CompositionNineGridBrush; 2]>,
     shadow_reach: f32,
     /// How far it falls, and which way.
     shadow_drop: (f32, f32),
@@ -51,8 +52,9 @@ pub struct GlassStyle {
 impl GlassStyle {
     /// `round`: 1 for a shadow of round corners, 0 for one of square ones. `way`: where it falls, `(0, 1)` is down.
     pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, (strength, round): (f32, f32), way: (f32, f32)) -> Result<GlassStyle> {
-        let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale * round).round());
-        let make = || -> Result<CompositionNineGridBrush> {
+        let reach = (34.0 * scale).round();
+        let make = |corner: f32| -> Result<CompositionNineGridBrush> {
+            let corner = (corner * scale * round).round();
             let inset = reach + corner;
             let n = (inset * 2.0) as u32 + 2;
             let px = shadow_pixels(n, reach, corner, strength);
@@ -64,11 +66,15 @@ impl GlassStyle {
             nine.SetSource(layer.brush())?;
             Ok(nine)
         };
-        let shadow = if strength > 0.0 { Some(make()?) } else { None };
-        let drop = (reach * 0.18).round();
+        let shadow = if strength > 0.0 { Some([make(CORNERS[0])?, make(CORNERS[1])?]) } else { None };
+        let drop = (reach * 0.24).round();
         Ok(GlassStyle { backdrop, shadow, shadow_reach: reach, shadow_drop: (way.0 * drop, way.1 * drop) })
     }
 }
+
+/// How round the two shadows are at 100 %: that of islands and menus, and that of panels. One that is less round than its glass
+/// looks out at the corners.
+const CORNERS: [f32; 2] = [22.0, 34.0];
 
 fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
     let half = n as f32 / 2.0;
@@ -79,9 +85,9 @@ fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
             let (px, py) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
             let (qx, qy) = (px - edge + corner, py - edge + corner);
             let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
-            // A wide soft fall-off plus a tight contact shadow.
-            let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
-            let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
+            // Wide and faint, and hardly darker right at the edge: any more of it is seen as an outline.
+            let soft = (1.0 - (d / reach).clamp(0.0, 1.0)).powf(2.4) * 0.30;
+            let tight = (1.0 - (d / (reach * 0.18)).clamp(0.0, 1.0)).powi(2) * 0.08;
             let a = ((soft + tight) * strength).clamp(0.0, 1.0);
             out.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
         }
@@ -97,6 +103,37 @@ pub struct Shape {
     pub radius: f32,
 }
 
+/// What takes glass along without changing its shape: the hover, the way over the edge of the screen. It mirrors what the
+/// compositor runs, because what is seen through the glass is drawn by us.
+pub struct Way {
+    pub visual: Visual,
+    /// How far it is from its place, and how large.
+    at: Cell<[Animated; 3]>,
+}
+impl Way {
+    pub fn new(visual: Visual) -> Way {
+        Way { visual, at: Cell::new([Animated::new(0.0), Animated::new(0.0), Animated::new(1.0)]) }
+    }
+    /// The same as `go_at` was told: `i` is 0 and 1 for the place, 2 for the size.
+    pub fn go(&self, i: usize, from: Option<f32>, to: f32, on: Option<Spring>, after: Duration, speed: Option<f32>) {
+        let (mut at, start) = (self.at.get(), Instant::now() + after);
+        if let Some(f) = from {
+            at[i].set(f);
+        }
+        match (on, speed) {
+            (Some(s), Some(v)) => at[i].throw(start, to, s, v),
+            _ => drop(at[i].go(start, to, on)),
+        }
+        self.at.set(at);
+    }
+    fn now(&self, now: Instant) -> [f32; 3] {
+        self.at.get().map(|a| a.value(now))
+    }
+    fn rests(&self, now: Instant) -> bool {
+        self.at.get().iter().all(|a| a.settled(now))
+    }
+}
+
 pub struct Glass {
     gfx: Rc<Gfx>,
     pub root: ContainerVisual,
@@ -106,20 +143,37 @@ pub struct Glass {
     /// Hardly a trace of white, and only while the glass is drawn anew.
     veil: SpriteVisual,
     shadow: SpriteVisual,
+    shades: RefCell<Option<[CompositionNineGridBrush; 2]>>,
+    /// How far they reach, in pixels.
+    reach: Cell<f32>,
     rim: ShapeVisual,
     /// Clipped to the shape; its origin is the overlay's origin.
     pub content: ContainerVisual,
     /// Not clipped; its origin is the overlay's origin too.
     pub above: ContainerVisual,
+    /// Above everything else: what flies from one page to the next. Its origin is the point that stays while the glass grows,
+    /// so that it is the same for all pages.
+    pub flock: ContainerVisual,
     anchor: Cell<(f32, f32)>,
     values: RefCell<[Animated; 5]>,
+    /// When each of them set out: by the clock, and in the time of its spring.
+    began: Cell<[(Instant, Instant); 5]>,
+    /// The compositor has not begun with these yet.
+    waits: Cell<[bool; 5]>,
     visible: Cell<bool>,
     pressed: Cell<bool>,
     bare: Cell<bool>,
-    lifted: Cell<(f32, f32)>,
+    /// What is seen through it is a picture of the whole screen.
+    still: Cell<bool>,
+    lifted: Way,
+    carried: RefCell<Option<Rc<Way>>>,
     fade_until: Cell<Option<Instant>>,
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
+    /// The picture that it cuts its shape out of, if that is Liquid Glass.
+    liquid: RefCell<Option<CompositionBrush>>,
+    /// What holds it to the glass it comes out of.
+    neck: RefCell<Option<Neck>>,
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
@@ -162,7 +216,7 @@ impl Glass {
         }
         let content = c.CreateContainerVisual()?;
         body.Children()?.InsertAtTop(&content)?;
-        let above = c.CreateContainerVisual()?;
+        let (above, flock) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
 
         let rim = c.CreateShapeVisual()?;
         rim.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
@@ -179,8 +233,11 @@ impl Glass {
         kids.InsertAtTop(&body)?;
         kids.InsertAtTop(&rim)?;
         kids.InsertAtTop(&above)?;
+        kids.InsertAtTop(&flock)?;
         root.SetIsVisible(false)?;
+        let lifted = Way::new(root.cast()?);
         Ok(Glass {
+            lifted,
             gfx: gfx.clone(),
             root,
             props,
@@ -188,17 +245,25 @@ impl Glass {
             tint,
             veil,
             shadow,
+            shades: RefCell::default(),
+            reach: Cell::new(34.0),
             rim,
             content,
             above,
+            flock,
             anchor: Cell::new((0.0, 0.0)),
             values: RefCell::new([Animated::new(0.0); 5]),
+            began: Cell::new([(Instant::now(), Instant::now()); 5]),
+            waits: Cell::new([false; 5]),
             visible: Cell::new(false),
             pressed: Cell::new(false),
             bare: Cell::new(false),
-            lifted: Cell::new((0.0, 0.0)),
+            still: Cell::new(false),
+            carried: RefCell::new(None),
             fade_until: Cell::new(None),
             frost: RefCell::new(None),
+            liquid: RefCell::new(None),
+            neck: RefCell::new(None),
         })
     }
 
@@ -224,6 +289,12 @@ impl Glass {
         let liquid = matches!(s.backdrop, Backdrop::Liquid(_)) && p.edge.is_none();
         let live_host = matches!(s.backdrop, Backdrop::Live);
         let screen_backdrop = matches!(s.backdrop, Backdrop::Wallpaper(_)) || liquid;
+        self.liquid.replace(match &s.backdrop {
+            Backdrop::Liquid(b) if liquid => Some(b.clone()),
+            _ => None,
+        });
+        // It would show the old one.
+        self.part()?;
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
@@ -252,12 +323,15 @@ impl Glass {
         }
         // Wallpaper and Liquid backdrops span the whole overlay; live host backdrop follows the glass shape.
         let expr = |e: &HSTRING| self.expr(e);
+        self.still.set(screen_backdrop);
         if screen_backdrop {
             self.backdrop.StopAnimation(h!("Offset"))?;
             self.backdrop.StopAnimation(h!("Size"))?;
-            self.backdrop.SetOffset(Vector3::default())?;
             self.backdrop.SetSize(self.rim.Size()?)?;
+            self.hold_still()?;
         } else {
+            self.backdrop.StopAnimation(h!("Scale"))?;
+            self.backdrop.SetScale(Vector3 { X: 1.0, Y: 1.0, Z: 1.0 })?;
             self.backdrop.StartAnimation(h!("Offset"), &expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
             self.backdrop.StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
         }
@@ -272,19 +346,60 @@ impl Glass {
 
         let rim = c.CreateLinearGradientBrush()?;
         rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim.0))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.1))?)?;
+        if liquid {
+            rim.SetEndPoint(Vector2 { X: 1.0, Y: 1.0 })?;
+            for (at, a) in crate::liquid::RIM {
+                rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(Color::WHITE.alpha(a * crate::liquid::rim_light(p))))?)?;
+            }
+        } else {
+            rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+            rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim.0))?)?;
+            rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.1))?)?;
+        }
         let line = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
         line.SetStrokeBrush(&rim)?;
         line.SetStrokeThickness(if p.edge.is_some() { 2.0 } else { 1.0 })?;
-        self.rim.SetIsVisible(!liquid)?;
 
-        let Some(shadow) = &s.shadow else { return self.shadow.SetBrush(None::<&CompositionBrush>) };
-        self.shadow.SetBrush(shadow)?;
+        self.shades.replace(s.shadow.clone());
+        self.reach.set(s.shadow_reach);
+        self.shade(self.target().radius)?;
+        if s.shadow.is_none() {
+            return Ok(());
+        }
         let (r, (dx, dy)) = (s.shadow_reach, s.shadow_drop);
         self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {}, g.py - g.h * g.ay - {}, 0)", r - dx, r - dy)))?)?;
         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
+    }
+
+    /// A picture as large as the screen is seen through the glass. It has to stay where it is while the glass grows, hops or
+    /// slides over the edge, or what lies behind would seem to move along. So it takes back whatever is done to the glass, in
+    /// the compositor and with the same numbers.
+    fn hold_still(&self) -> Result<()> {
+        // Where `v` has a point that is at `x` without it.
+        let back = |v: &str, x: &str| format!("({x} / {v}.Scale + {v}.CenterPoint - ({v}.CenterPoint + {v}.Offset) / {v}.Scale)");
+        let carried = self.carried.borrow();
+        let zero = "Vector3(0, 0, 0)";
+        let (at, size) = match &*carried {
+            Some(_) => (back("s", &back("c", zero)), "Vector3(1, 1, 1) / s.Scale / c.Scale"),
+            None => (back("s", zero), "Vector3(1, 1, 1) / s.Scale"),
+        };
+        for (name, e) in [(h!("Offset"), at.as_str()), (h!("Scale"), size)] {
+            let e = self.gfx.compositor.CreateExpressionAnimationWithExpression(&HSTRING::from(e))?;
+            e.SetReferenceParameter(h!("s"), &self.root)?;
+            if let Some(c) = &*carried {
+                e.SetReferenceParameter(h!("c"), &c.visual)?;
+            }
+            self.backdrop.StartAnimation(name, &e)?;
+        }
+        Ok(())
+    }
+    /// It is taken along by that from now on.
+    pub(crate) fn carry(&self, way: &Rc<Way>) -> Result<()> {
+        self.carried.replace(Some(way.clone()));
+        if self.still.get() {
+            self.hold_still()?;
+        }
+        Ok(())
     }
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
@@ -300,6 +415,51 @@ impl Glass {
         let x = self.gfx.compositor.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("Vector3(g.px - {w} * g.ax, g.py - {h} * g.ay, 0)")))?;
         x.SetReferenceParameter(h!("g"), &self.props)?;
         v.StartAnimation(h!("Offset"), &x)
+    }
+
+    /// The same, but it goes along with the side of the glass where one begins to read, while that grows and shrinks.
+    pub fn hug(&self, v: &ContainerVisual, w: f32, h: f32, right: bool) -> Result<()> {
+        v.SetSize(Vector2 { X: w, Y: h })?;
+        let far = if right { format!(" + g.w - {w}") } else { String::new() };
+        let x = self.expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax{far}, g.py - {h} * g.ay, 0)")))?;
+        v.StartAnimation(h!("Offset"), &x)
+    }
+
+    /// The same, but its upper edge stays on that of the glass while that becomes higher or lower.
+    pub fn ride(&self, v: &ContainerVisual, w: f32, h: f32) -> Result<()> {
+        v.SetSize(Vector2 { X: w, Y: h })?;
+        v.StartAnimation(h!("Offset"), &self.expr(&HSTRING::from(format!("Vector3(g.px - {w} * g.ax, g.py - g.h * g.ay, 0)")))?)
+    }
+    /// A number that is `at` once the glass is `h` high, and until then more by as much as the glass is higher, or less with
+    /// a `way` of -1. Never below 0.
+    pub fn along(&self, o: &impl Interface, name: &HSTRING, at: f32, way: f32, h: f32) -> Result<()> {
+        o.cast::<CompositionObject>()?.StartAnimation(name, &self.expr(&HSTRING::from(format!("Max({at} + {way} * (g.h - {h}), 0)")))?)
+    }
+
+    /// Let content of size `w`×`h` that was pinned become smaller together with the glass, and fade until that is only `to` high.
+    /// So there is never glass with nothing in it.
+    pub fn shrink(&self, v: &ContainerVisual, w: f32, h: f32, to: f32) -> Result<()> {
+        let (ax, ay) = self.anchor.get();
+        v.SetCenterPoint(Vector3 { X: w * ax, Y: h * ay, Z: 0.0 })?;
+        let k = format!("Min(g.w / {w}, 1)");
+        v.StartAnimation(h!("Scale"), &self.expr(&HSTRING::from(format!("Vector3({k}, {k}, 1)")))?)?;
+        v.StartAnimation(h!("Opacity"), &self.expr(&HSTRING::from(format!("Clamp((g.h - {to}) / {} * 1.3 - 0.3, 0, 1)", (h - to).max(1.0))))?)
+    }
+
+    /// The other way round: pinned content of width `w` and height `h` grows with the glass that becomes larger than it.
+    pub fn swell(&self, v: &ContainerVisual, w: f32, h: f32) -> Result<()> {
+        let (ax, ay) = self.anchor.get();
+        v.SetCenterPoint(Vector3 { X: w * ax, Y: h * ay, Z: 0.0 })?;
+        let k = format!("Max(g.w / {w}, 1)");
+        v.StartAnimation(h!("Scale"), &self.expr(&HSTRING::from(format!("Vector3({k}, {k}, 1)")))?)
+    }
+    /// What flies goes along with the glass, and with the list it is to land in.
+    pub fn lead(&self, list: Option<&ContainerVisual>) -> Result<()> {
+        let x = self.expr(if list.is_some() { h!("Vector3(g.px, g.py + l.Offset.Y, 0)") } else { h!("Vector3(g.px, g.py, 0)") })?;
+        if let Some(l) = list {
+            x.SetReferenceParameter(h!("l"), l)?;
+        }
+        self.flock.StartAnimation(h!("Offset"), &x)
     }
 
     fn numbers(&self, s: Shape) -> [f32; 5] {
@@ -322,22 +482,75 @@ impl Glass {
 
     /// Head for a shape. `None` jumps there.
     pub fn move_to(&self, s: Shape, spring: Option<Spring>) -> Result<()> {
+        self.send(s, [spring; 5])
+    }
+    /// Wear the shadow that is as round as the glass is going to be.
+    fn shade(&self, radius: f32) -> Result<()> {
+        let between = (CORNERS[0] + CORNERS[1]) / 2.0 / 34.0;
+        match &*self.shades.borrow() {
+            // Told from how far it reaches, which is 34 at 100 %.
+            Some(s) => self.shadow.SetBrush(&s[(radius > between * self.reach.get()) as usize]),
+            None => self.shadow.SetBrush(None::<&CompositionBrush>),
+        }
+    }
+    /// The same with a spring for each: the two of the point that stays, the width, the height and the radius.
+    pub fn send(&self, s: Shape, springs: [Option<Spring>; 5]) -> Result<()> {
+        self.shade(s.radius)?;
         let now = Instant::now();
         let target = self.numbers(s);
         let mut vals = self.values.borrow_mut();
-        for (i, a) in vals.iter_mut().enumerate() {
-            if a.target() == target[i] && (spring.is_some() || a.settled(now)) {
+        let (seen, mut began, mut waits) = (self.clocks(now), self.began.get(), self.waits.get());
+        for (i, (a, spring)) in vals.iter_mut().zip(springs).enumerate() {
+            if a.target() == target[i] && (spring.is_some() || a.settled(seen[i])) {
                 continue;
             }
-            drive(&self.gfx.compositor, &self.props, NAMES[i], a, target[i], spring, now)?;
+            (began[i], waits[i]) = ((now, seen[i]), true);
+            self.began.set(began);
+            self.waits.set(waits);
+            drive(&self.gfx.compositor, &self.props, NAMES[i], a, target[i], spring, seen[i])?;
         }
         Ok(())
+    }
+    /// The same for what a hand has let go: it sets out as fast as it was going, in pixels per second.
+    pub fn throw(&self, s: Shape, spring: Option<Spring>, speed: (f32, f32)) -> Result<()> {
+        if let Some(on) = spring {
+            let (now, target) = (self.clocks(Instant::now()), self.numbers(s));
+            let mut vals = self.values.borrow_mut();
+            for (i, v) in [speed.0, speed.1].into_iter().enumerate() {
+                let at = vals[i].value(now[i]);
+                // What is there already stays there.
+                if at != target[i] {
+                    vals[i].throw(now[i], at, on, v);
+                }
+            }
+        }
+        self.move_to(s, spring)
+    }
+    /// It moves, but the compositor has not begun with it yet.
+    pub fn waits(&self) -> bool {
+        self.waits.get().contains(&true)
+    }
+    /// The compositor has all changes now, and its springs start. With a lot to paint that is 20 ms after they were set.
+    pub fn started(&self, now: Instant) {
+        let mut began = self.began.get();
+        began.iter_mut().zip(self.waits.replace([false; 5])).filter(|b| b.1).for_each(|(b, _)| b.0 = now);
+        self.began.set(began);
+    }
+    /// What time it is for each spring. The compositor does not count exactly as our clock does.
+    fn clocks(&self, now: Instant) -> [Instant; 5] {
+        // Not for ever, should nobody say that they have started.
+        let late = |waits| if waits { Duration::from_millis(100) } else { Duration::ZERO };
+        let (pace, waits) = (crate::frames::pace(), self.waits.get());
+        [0, 1, 2, 3, 4].map(|i| {
+            let (real, spring) = self.began.get()[i];
+            spring + now.saturating_duration_since(real + late(waits[i])).mul_f64(pace)
+        })
     }
     /// Put what has arrived where it belongs once more. A spring that runs while the screen is off can get
     /// stuck on its way, and nothing tells.
     pub fn settle(&self) -> Result<()> {
-        let now = Instant::now();
-        for (a, name) in self.values.borrow_mut().iter_mut().zip(NAMES) {
+        let clocks = self.clocks(Instant::now());
+        for ((a, name), now) in self.values.borrow_mut().iter_mut().zip(NAMES).zip(clocks) {
             if a.settled(now) {
                 let to = a.target();
                 drive(&self.gfx.compositor, &self.props, name, a, to, None, now)?;
@@ -345,12 +558,48 @@ impl Glass {
         }
         Ok(())
     }
+    /// It comes out of other glass there, and goes back. Only Liquid Glass holds on to it. `host`: what lies above both.
+    pub fn joined(&self, mouth: Mouth, scale: f32, host: &ContainerVisual) -> Result<()> {
+        self.part()?;
+        let Some(brush) = &*self.liquid.borrow() else { return Ok(()) };
+        let n = Neck::new(&self.gfx, &self.props, brush, self.rim.Size()?, mouth, scale)?;
+        host.Children()?.InsertAtBottom(&n.visual)?;
+        self.neck.replace(Some(n));
+        Ok(())
+    }
+    /// Nothing holds it any more.
+    pub fn part(&self) -> Result<()> {
+        self.neck.take().map_or(Ok(()), |n| n.visual.Parent()?.Children()?.Remove(&n.visual))
+    }
+    /// Whether it comes out of other glass.
+    pub fn holds(&self) -> bool {
+        self.neck.borrow().is_some()
+    }
+    /// See `Neck::melts`.
+    pub fn melts(&self, now: Instant) -> Option<(f32, f32, f32)> {
+        self.neck.borrow().as_ref()?.melts(self.shape(now))
+    }
     /// Where it is on screen right now.
     pub fn shape(&self, now: Instant) -> Shape {
-        let v = self.values.borrow();
-        let [px, py, w, h, r] = [0, 1, 2, 3, 4].map(|i| v[i].value(now));
+        let (v, t) = (self.values.borrow(), self.clocks(now));
+        let [px, py, w, h, r] = [0, 1, 2, 3, 4].map(|i| v[i].value(t[i]));
         let (ax, ay) = self.anchor.get();
         Shape { rect: rect(px - w * ax, py - h * ay, w, h), radius: r }
+    }
+    /// The same with everything that takes it along.
+    pub fn seen(&self, now: Instant) -> Shape {
+        let s = self.shape(now);
+        let [x, y, _] = self.lifted.now(now);
+        let r = s.rect.offset(x, y);
+        let Some([x, y, k]) = self.carried.borrow().as_ref().map(|c| c.now(now)) else { return Shape { rect: r, ..s } };
+        // Around the point that stays while it grows, see `rest`.
+        let (ax, ay) = self.anchor.get();
+        let (cx, cy) = (s.rect.x + s.rect.w * ax, s.rect.y + s.rect.h * ay);
+        Shape { rect: rect(cx + (r.x - cx) * k + x, cy + (r.y - cy) * k + y, r.w * k, r.h * k), radius: s.radius * k }
+    }
+    /// Whether any of that moves.
+    pub fn moves(&self, now: Instant) -> bool {
+        !(self.settled(now) && self.lifted.rests(now) && self.carried.borrow().as_ref().is_none_or(|c| c.rests(now)))
     }
     pub fn target(&self) -> Shape {
         let v = self.values.borrow();
@@ -360,10 +609,10 @@ impl Glass {
     }
     /// How long until nothing of it is more than a pixel from where it belongs.
     pub fn left(&self, now: Instant) -> Duration {
-        self.values.borrow().iter().map(|v| v.left(now, 1.0)).max().unwrap_or_default()
+        self.values.borrow().iter().zip(self.clocks(now)).map(|(v, t)| v.left(t, 1.0)).max().unwrap_or_default()
     }
     pub fn settled(&self, now: Instant) -> bool {
-        self.values.borrow().iter().all(|v| v.settled(now))
+        self.values.borrow().iter().zip(self.clocks(now)).all(|(v, t)| v.settled(t))
     }
     pub fn visible(&self) -> bool {
         self.visible.get()
@@ -393,6 +642,9 @@ impl Glass {
         let parts: [Visual; 4] = [self.shadow.cast()?, self.backdrop.cast()?, self.tint.cast()?, self.rim.cast()?];
         parts.iter().try_for_each(|v| fade(v, None, if on { 0.0 } else { 1.0 }, time, Duration::ZERO))
     }
+    pub fn is_bare(&self) -> bool {
+        self.bare.get()
+    }
     /// It ends where windows begin, so it throws no shadow on them.
     pub fn flat(&self) -> Result<()> {
         self.shadow.SetIsVisible(false)
@@ -406,18 +658,18 @@ impl Glass {
         self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
         scale(&self.root, None, if down { 0.955 } else { 1.0 }, on, Duration::ZERO)
     }
-    /// Current hover lift offset in physical pixels.
+    /// How far it is to rise.
     pub fn lifted(&self) -> (f32, f32) {
-        self.lifted.get()
+        let [x, y, _] = self.lifted.at.get().map(|a| a.target());
+        (x, y)
     }
     /// Rise towards the pointer by so many pixels; none to lie down again.
     pub fn lift(&self, by: (f32, f32), on: Option<Spring>) -> Result<()> {
-        let was = self.lifted.replace(by);
-        if was.0 != by.0 {
-            go(&self.root, h!("Offset.X"), None, by.0, on, Duration::ZERO)?;
-        }
-        if was.1 != by.1 {
-            go(&self.root, h!("Offset.Y"), None, by.1, on, Duration::ZERO)?;
+        for (i, name, to) in [(0, h!("Offset.X"), by.0), (1, h!("Offset.Y"), by.1)] {
+            if self.lifted.at.get()[i].target() != to {
+                self.lifted.go(i, None, to, on, Duration::ZERO, None);
+                go(&self.root, name, None, to, on, Duration::ZERO)?;
+            }
         }
         Ok(())
     }
@@ -475,14 +727,18 @@ impl Glass {
 
 /// Run one number on a spring in the compositor, starting from where it is and how fast it moves.
 pub fn drive(c: &Compositor, props: &CompositionPropertySet, name: &HSTRING, a: &mut Animated, target: f32, spring: Option<Spring>, now: Instant) -> Result<()> {
-    let from = a.value(now);
-    let v = a.go(now, target, spring);
+    let (from, rests) = (a.value(now), a.settled(now));
+    let mut v = a.go(now, target, spring);
+    if let Some(s) = spring.filter(|_| rests) {
+        v = (target - from) * s.omega * Motion::KICK;
+        a.throw(now, target, s, v);
+    }
     match spring {
         Some(s) if !a.settled(now) => {
             let x = c.CreateSpringScalarAnimation()?;
             x.SetDampingRatio(s.zeta)?;
             x.SetPeriod(span(s.period()))?;
-            x.SetInitialValue(&single(from)?)?;
+            // From where it is, which the compositor knows better: while we were painting, it may have gone on.
             x.SetInitialVelocity(v)?;
             x.SetFinalValue(&single(target)?)?;
             props.StartAnimation(name, &x)

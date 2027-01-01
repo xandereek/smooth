@@ -1,7 +1,7 @@
 //! Doing what was asked for.
 use crate::app::{App, Tick};
 use crate::jobs;
-use crate::overlay::{floats, grows_from, panel_grows_from, Slot};
+use crate::overlay::{floats, grows_from, panel_grows_from, Panel, Slot};
 use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
@@ -66,6 +66,15 @@ fn brings_nothing(a: &Act) -> bool {
     )
 }
 
+/// The menu of the bar on what is there: an island has settings of its own.
+pub fn menu_at(slot: Slot) -> Menu {
+    match slot {
+        Slot::Bar(i) => Menu::Island(i),
+        // The keys of the music belong to the pill.
+        Slot::Keys => Menu::Island(Island::Pill),
+        _ => Menu::Bar,
+    }
+}
 impl App {
     /// Switch something of the network on or off. Answers from before that do not count.
     fn switch(&mut self, c: net::Cmd) {
@@ -91,6 +100,14 @@ impl App {
             self.say(tr("Virtual desktops"), tr("That did not work"));
         }
     }
+    /// All windows and desktops: our own picture of them, or that of Windows, which lies over the bar.
+    fn task_view(&mut self) {
+        if self.st.cfg.general.win_tab {
+            self.overview();
+        } else {
+            self.at_desks(desks::task_view);
+        }
+    }
     /// So many desktops further, but not past the last or the first one.
     pub fn next_desk(&mut self, by: isize) {
         let now = self.st.desks.shown as isize;
@@ -102,7 +119,9 @@ impl App {
     pub fn act(&mut self, a: Act, at: At) {
         // A menu is gone once something was chosen from it, except opening a layered submenu.
         let submenu = at.slot == Slot::Menu && matches!(a, Act::Open(What::Menu(_)));
-        let chosen = matches!(at.slot, Slot::Menu | Slot::SubMenu) && !submenu;
+        // What is set right on an island can be seen there, and one may want to set more.
+        let stays = at.slot == Slot::Menu && matches!(a, Act::Set(_)) && matches!(self.shown.menu, Some(Panel { what: What::Menu(Menu::Island(_)), .. }));
+        let chosen = matches!(at.slot, Slot::Menu | Slot::SubMenu) && !submenu && !stays;
         if chosen {
             self.close_menu();
         }
@@ -126,6 +145,7 @@ impl App {
                 self.open_submenu(target, at.monitor, anchor);
             }
             Act::Open(What::Menu(m)) => {
+                let m = if m == Menu::Bar { menu_at(at.slot) } else { m };
                 let mut point = (at.x, at.y);
                 // A menu of the bar has nothing to do with the panel that is open next to it.
                 if let Slot::Bar(i) = at.slot {
@@ -241,6 +261,14 @@ impl App {
                 }
                 self.dirty |= topic::VIEW;
             }
+            Act::More(p) => {
+                let more = &mut self.st.more;
+                match more.iter().position(|x| *x == p) {
+                    Some(i) => drop(more.remove(i)),
+                    None => more.push(p),
+                }
+                self.dirty |= topic::VIEW;
+            }
             Act::Letter(l) => self.go_to_letter(at.monitor, l, false),
             Act::Ungroup(id) => self.arrange(|p| p.ungroup(id)),
             Act::Group(app, with) => self.arrange(|p| {
@@ -300,14 +328,15 @@ impl App {
             }
             Act::Window(h) => {
                 self.close(false);
-                wins::activate(h);
+                self.come_forward(h);
             }
             Act::ShowDesktop => self.show_desktop(),
-            Act::Desktop(n) if n == self.st.desks.shown => self.at_desks(desks::task_view),
+            Act::Desktop(n) if n == self.st.desks.shown => self.task_view(),
             Act::Desktop(n) => self.next_desk(n as isize - self.st.desks.shown as isize),
             Act::NewDesktop => self.at_desks(desks::add),
             Act::CloseDesktop => self.at_desks(desks::close),
-            Act::TaskView => self.at_desks(desks::task_view),
+            Act::CloseDesk(n) => self.close_desk(n),
+            Act::TaskView => self.task_view(),
             Act::EmptyRecycleBin => {
                 self.expect();
                 self.close(false);
@@ -346,6 +375,21 @@ impl App {
                         (t.position, t.at, t.playing) = (t.now(), Instant::now(), !t.playing);
                         self.dirty |= topic::MEDIA;
                     }
+                }
+                let way = match c {
+                    media::Cmd::Next | media::Cmd::Preview(_, media::Button::Next) => Some(1.0),
+                    media::Cmd::Prev | media::Cmd::Preview(_, media::Button::Previous) => Some(-1.0),
+                    _ => None,
+                };
+                if let Some(way) = way {
+                    // The key answers at once; the song takes as long as the player needs.
+                    self.st.skips = (self.st.skips.0.wrapping_add(1), way);
+                    self.skipped = Some((Instant::now(), way));
+                    self.dirty |= topic::MEDIA;
+                }
+                if let (media::Cmd::Source(to), Some(from)) = (c, self.st.track.as_ref().and_then(|t| t.source)) {
+                    // As if they lay side by side.
+                    self.skipped = Some((Instant::now(), if to > from { 1.0 } else { -1.0 }));
                 }
                 let _ = self.to.media.send(c);
             }
@@ -755,7 +799,12 @@ impl App {
                 self.set(|c| c.weather.town = Some(t));
             }
             Act::Here => jobs::here(&self.link),
-            Act::Set(f) => self.set(|c| f(c)),
+            Act::Set(f) => {
+                self.set(|c| f(c));
+                if matches!(self.shown.menu, Some(Panel { what: What::Menu(Menu::Island(i)), .. }) if !self.st.cfg.bar.has(i)) {
+                    self.leave_menu();
+                }
+            }
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {
                     self.say(tr("That did not work"), &e.message());
@@ -808,7 +857,7 @@ impl App {
             }
             Act::ColorPicker => {
                 self.close(false);
-                crate::pick::colour(&self.link);
+                crate::pick::colour(&self.link, self.st.pal, self.motion, self.st.cfg.look.font.clone());
             }
             Act::Quit => self.quit(),
             Act::RestartExplorer => util::thread("explorer", || {
@@ -859,12 +908,12 @@ impl App {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
                 // The one at the very back comes next, so clicking again goes through all of them.
-                wins::activate(*w.last().unwrap());
+                self.come_forward(*w.last().unwrap());
             }
             None => {
                 self.close(false);
                 self.poke(id, Poke::Hop(STEP));
-                wins::activate(w[0]);
+                self.come_forward(w[0]);
             }
         }
     }
@@ -926,7 +975,7 @@ impl App {
         };
         self.close(false);
         self.poke(&self.st.icon_of(id, w), Poke::Hop(STEP));
-        wins::activate(w);
+        self.come_forward(w);
     }
     fn launch(&mut self, id: String, admin: bool) {
         self.expect();
@@ -1171,22 +1220,14 @@ impl App {
         }
     }
 
-    /// The colour under the pointer, and the click that takes it.
-    pub fn picked(&mut self, p: Option<(smooth_core::color::Color, i32, i32, bool)>) {
-        self.shown.picker = None;
-        self.dirty |= topic::VIEW;
-        let Some((c, x, y, taken)) = p else { return };
+    pub fn picked(&mut self, c: smooth_core::color::Color) {
         let hex = c.hex();
-        if taken {
-            self.copy(&hex);
-            // Our own copies do not come by like those of others.
-            if self.st.cfg.feeds.clipboard {
-                self.keep(StashKind::Text(hex.clone()));
-            }
-            self.say(tr("Copied"), &hex);
-        } else {
-            self.cursor_tip(hex, x, y);
+        self.copy(&hex);
+        // Our own copies do not come by like those of others.
+        if self.st.cfg.feeds.clipboard {
+            self.keep(StashKind::Text(hex.clone()));
         }
+        self.say(tr("Copied"), &hex);
     }
 
     /// To-dos ticked off before today have done their duty.

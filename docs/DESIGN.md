@@ -38,7 +38,8 @@ way: it has the whole screen before the first frame and until the last. With *Fl
 separately and leaves the islands in place.
 Neither window ever takes part in Alt+Tab, Win+Tab or “show desktop”.
 
-Above the painted content come live window pictures from the window manager (`compose/thumbs.rs`).
+Above the painted content come live window pictures from the window manager (`compose/thumbs.rs`). Nothing can be painted over them, so
+the song of a player stands below its window. A picture has the shape of its window, measured when it is about to be shown (`wins::shape`).
 
 What differs between screens is in `bar.screens`, by the path of the device (`util::monitor_names`), because the names and numbers of Windows
 change with a restart. Only the difference is kept, so whatever is set for all of them still reaches every screen. A screen
@@ -67,6 +68,15 @@ blur between backdrop and tint that takes care of those (`Glass::over`).
 Windows draws a live backdrop again only where something in front of it changes. After a panel has closed, the islands could stay grey until the
 pointer passed over them, so they get a veil too faint to see for a moment (`Glass::freshen`).
 
+The edge of Liquid Glass is measured on pictures of macOS 26. The light on it is the colour of the glass, only lighter, so dark glass has very little of
+it. It comes in at the upper left corner and leaves at the opposite one. The compositor draws the hairline (`liquid::RIM`) and the shader the few
+pixels inside it. At the lip one sees what lies further inside, mirrored, and never what is beside the glass.
+
+What lies on the glass comes in two kinds. `Ui::plate` is a piece of glass with an edge, for what can be pressed or is chosen. `Ui::flat` and `Ui::card`
+are only a little lighter than the panel, for what things lie on or in. Cards do not lie on cards: rows that belong together share one and have a
+hairline between them. A panel is rounder than the cards in it by the room between their edges (`ui::CARD`, `views::radius`), and buttons, fields,
+switches and the islands are round all the way. The accent colour is for what is on and for the one key that matters.
+
 ## Movement
 
 `motion` describes springs by angular frequency and damping, and keeps an exact model of each one that runs. When a movement is
@@ -80,6 +90,27 @@ folder during that movement reuses the sheet and reverses the springs and fades.
 Measured, because the documentation says otherwise: what the Windows spring animation calls `Period` is `1/ω`, not the time of one
 oscillation.
 
+A list is moved by the sum of many springs (`motion::Flow`, `compose/parts.rs`: `Scroll`). Each notch of the wheel starts one of its own from rest, and
+none that runs is touched. The sum is exactly the movement of one spring that is given new targets, without anybody having to guess where that one is
+by the time the news reaches the compositor; that guess was off by a frame or two, and could be seen as a jolt.
+
+Where rows of a list come or go, the list is painted in two parts that meet at that place (`surface.rs`: `parting`). The lower one slides, and what
+comes or goes seems to lie under the row above.
+
+A page is painted again in place when something on it changes. `Layer::change` keeps the picture before for a moment, and an effect goes from one to
+the other pixel by pixel. So what is the same in both does not flicker, also where one can see through it. What is painted again within 200 ms, and
+what somebody types, changes at once.
+
+What should glide instead is declared with `Ui::glide`: the plate of a choice, the knob of a switch, the filled part of a slider, each with the words
+that lie on it. It is painted like all else until it is elsewhere for the first time. Then it gets a layer of its own (`Glider`) and is left out of the
+picture. A slider under the pointer is put where that is at once, and only its row is painted; the rest of the page follows every 90 ms.
+
+When a panel becomes higher or lower, what is at its top stays on the upper edge of the glass and what is at its end on the lower one
+(`Page::part_at`). `seam` finds out where the two meet, from what has gone down by exactly as much as the panel has grown.
+
+What belongs to the song that plays is declared as `Ui::moving` and not painted by the view: each part has a small window (`Reel`) in which
+the next one pushes the last one out.
+
 Three things move on layers of their own, so that they never have to know about each other:
 
 - An island sits in a *carrier* (`compose/play.rs`) that takes it over the edge of the screen and back. All islands set out from the pointer: the delay grows
@@ -90,11 +121,28 @@ Three things move on layers of their own, so that they never have to know about 
   and hops.
 - The highlight of a button is squeezed, and a round light clipped to the button spreads from the click. It is thrown away afterwards.
 
+The highlight is a plate of glass (`Frame::plate`): the light on it and the shine of its rim are expressions of where the pointer is, so a move of the
+pointer only sets that one property. The icon of the place comes up from it (`Rise`) on a layer of its own, for which the painted one is left out
+of the page: only those few pixels are painted again, in less than a millisecond. In a contrast theme and without animations the highlight is plain.
+
 To put a moving value somewhere *at once*, start an animation of a millisecond (`glass::put`). Stopping the old one and setting the value looks right
 and is wrong now and then: the compositor skips a value it believes to be there already, and does not know where an animation has left it.
 For the same reason a spring from a value to the same value is not started at all.
 
 If Windows is set to show no animations, or `look.animations` says so, values jump and only short fades remain.
+
+## Selecting icons on the desktop
+
+The sheet of glass that is pulled over the icons (`shell/lasso.rs`) has a thread, a window right above the desktop and a compositor of its own. Only its
+lip is frosted: a picture of the screen would be late and hide the icons, so there is none.
+
+Explorer still does the selecting, but does not draw its rectangle. Its list of icons chooses how to when a pull begins: in blue through its buffer, or without
+one as a dotted line. When the buffer is taken away right after that (`LVS_EX_DOUBLEBUFFER`, a message anybody may send), it does neither. Without any buffer
+icons would be missing in every second picture, so the window has that of Windows meanwhile (`WS_EX_COMPOSITED`). The list gets its own back after the pull, or
+from the guard. The colours of Windows would have been the other way: they belong to every program, and all windows are drawn again for them.
+
+That a pull has begun is told by the list taking the mouse for the third time while the button is down. A click takes it twice, and an icon that is dragged is
+taken over by another window.
 
 ## Painting
 
@@ -104,6 +152,9 @@ testing, keyboard focus, hover frames and screen readers. There is no tree of wi
 
 Everything that changes has a topic (a bit). A message sets bits, and a surface repaints if it cares about one of them. Long lists are
 painted in strips, only near what is visible.
+
+A page of the settings has what most people look for at the top and the rest behind one row (`List::more`), which searching looks into as well. Where a
+choice can be seen, a picture stays above the rows (`views/preview.rs`). The islands in it are painted by their own views, so it cannot be out of date.
 
 Direct2D draws into composition surfaces. The device is WARP, Windows' software rasteriser: the pictures are small and
 rarely change, and on the computer this was written on the driver of a hardware device alone took the program from 31 to 110 MB. The blur, the springs and the blending are done by
@@ -143,6 +194,16 @@ goes where its press went: if Windows saw Ctrl go down and not come up, it would
 
 The key above Tab is known by its place, because what it types depends on the keyboard. With Alt it goes through the windows of the app in
 front, but only when that is switched on: Japanese input methods and some editors use this shortcut.
+
+Task View lies in a layer of Windows above everything that is only on top (`GetWindowBand` says 7 and more, and 1 for ours), so no bar can be seen over
+it. Win+Tab opens a view of our own instead (`State::stays`). Its keys are let go at once, so it takes the keyboard like Start and
+closes when it loses it. For Alt+Tab the hook keeps the keys, and the program in front never notices.
+
+That view has the screen for itself. A window right below ours shows the desktop without its windows, as a live picture of the ones Explorer has it in, so a
+moving wallpaper goes on (`compose/stage.rs`). Over it, under the bar, lies one sheet of the same glass as everywhere (`Overlay::pane`). A program may have
+thrown away the picture of a minimised window, as Chrome does; one that is of a single colour gives way to the icon (`Overlay::blank`). The pictures of the windows set out from where
+those are and go back there: the compositor moves one as large as the larger end of its way, and a sharp small one takes over when it has arrived
+(`Thumbs::fly`). They lie over the windows before the desktop appears below them, so nothing blinks.
 
 Windows opens its own Start when Win is released and no other key came in between, so a key without a meaning is slipped in. While some games
 run, even minimised, Windows takes no keys from other programs. That is tried out when Win goes down in a game, and outside of one once Windows
@@ -207,12 +268,31 @@ Windows refuses while a file is open, and the pill passes that on.
 
 ## Music in the pill
 
-Pointing at the music brings its keys, 140 ms later, so that a pointer passing by changes nothing. The pill keeps the width it had (`state::Keys`)
-until the pointer leaves, also when the next song has another title. Otherwise the keys and the neighbours would run away from the pointer.
+Pointing at the music brings its keys, a little later, so that a pointer passing by changes nothing. They are beside the pill or in it, where they take
+the place of the wave and push the pill open (`layout::beside_pill`). Either way title and artist stay. With the next song the pill
+becomes as wide as its title while that slides in. The keys may move away from the pointer then, so a click where a song was skipped just before
+still means the same key (`App::skips_again`).
+
+A song can be pulled aside to skip it: with the mouse or a finger, with two of them, or with a wheel that tilts or is turned with Shift. What that
+means is decided in `core/swipe.rs`. It follows the hand inside of its place, and the next one pushes it out from where it was let go
+(`Reel::pull`). An island that can be moved is taken by whoever holds it for a moment first, or sets out up or down.
+
+The sign that skips is three arrows that take turns (`parts.rs`: `Skips`): the front one leaves, the other takes its place, and a new one grows in
+behind. One number on a spring says where all of them are, so it goes on smoothly however often it is pressed.
+
+The light under the pointer glides from key to key. On the way the pointer is on what lies around them, and that only lights up for one that stays there
+for 120 ms (`surface::only_passing`).
 
 The words of a song (`core/lyrics.rs`) are off until somebody wants them. Then lrclib.net is asked once for each song, a little after it has begun,
 and what it says stays in memory. Only a recording of the same length is taken, or the words would come at the wrong time. A timer waits for the next
 line, and only while it can be seen. All lines share one width in the pill.
+
+The slider beside the keys moves the volume of the player itself where that can be done (`platform/player.rs`, decided in `core/loudness.rs`). Only Spotify can:
+beside it lies `spotify_cli.exe`, made by Spotify, which talks to the one that runs. It is started when somebody looks at the slider or moves it, never in
+between, and takes about a third of a second. It is always told the name of this computer, or it would turn up a phone that plays from the same account.
+What it was told is read back, and if that is not true, or the program is missing, the slider moves the volume Windows has for the app. While Spotify does
+it, that one stays at 100 %. The slider in Spotify's window can be found through accessibility too, but it goes in steps of ten and belongs to
+whichever device plays.
 
 ## Handing on the keyboard
 
@@ -229,10 +309,11 @@ of its own, so that the file can have a name that says something wherever it is 
 picture, so the same one is never there twice. There is room for 60 pictures and 150 other things, or for fewer or more if somebody wants that; what
 is kept for good does not count. What is to be forgotten after some days goes with the minute of the clock, so nothing runs for it.
 
-The list and its pictures are sealed with the key Windows keeps for the user (`platform/vault.rs`), so another account, or a disk in another
-computer, shows nothing. It does not help against programs of the same user. What older versions wrote is read as it is. A picture that another
+The list is only in memory. Its pictures are files while the program runs, sealed with the key Windows keeps for the user (`platform/vault.rs`), so
+another account, or a disk in another computer, shows nothing. It does not help against programs of the same user. They are wiped at the end and at
+the next start, along with the lists older versions wrote, and by the guard if the program did not get to its end. A picture that another
 program is to see, because it is dragged out, opened, drawn on or shown in its folder, becomes an ordinary file before that and stays one: nobody
-knows how long the other program comes back to it. A list that cannot be opened is put aside as `stash.bad`.
+knows how long the other program comes back to it.
 
 Text that looks like an access key, a token or a private key is not remembered (`core/secrets.rs`). The patterns are few and strict: a commit, an address
 or a page about passwords has to stay. The text in a picture is read by Windows on this computer (`platform/ocr.rs`), and QR codes are made by
@@ -297,7 +378,20 @@ copies Explorer's updated rectangle back, so in-process, elevated, and third-par
 
 Windows asks every shell hook where a window goes when it is minimised (`HSHELL_GETMINRECT`) and waits only a moment for the answer. The
 main thread may be waiting for the next frame then, so the hook has a thread of its own (`win::listener`). It knows where the icons on the bar
-rest and passes everything else on. The animation is still the one of Windows.
+rest, also while the bar is hidden, and passes everything else on. The animation is still the one of Windows. The question comes a few
+milliseconds after a window was minimised or brought back, so it also is the sign for a hidden bar to come out for a moment and for the icon to
+give way (`App::flies`). Nobody is asked about a window that is full screen.
+
+Icons of the desktop that lie below a bar make room for it (`bar.icons_below`). Explorer is asked for its view of the desktop the documented way
+(`IShellWindows`, `IFolderView2`), on a thread of its own. Which icon goes where is decided in `core` (`deskicons::arrange`): the nearest free
+cell of the same grid on the same screen, and nobody else moves. The old places are kept in `icons.json` until the icons are back there: when the
+bar leaves, the option changes or Smooth ends. Then the guard does it, unless another copy takes over. One that somebody has moved since is none of
+ours any more. While Explorer arranges the icons itself nothing can be placed, and nothing is done. A copy for tests moves none, or only those
+with `SMOOTH_ICONS` in their name.
+
+Or the islands keep off the icons. Then those are only read, from the accessibility interface of Explorer's list (`deskicons::all`), and `layout::beside` moves a whole row of islands next to the ones it would cover, or leaves it where it is when there is no
+room. Nobody says when an icon is moved, so they are looked at again while the desktop is in front. What Smooth does not do is to reserve room
+only while the desktop can be seen: that changes the size of maximised windows, and Explorer would push the icons about.
 
 ## The profiles of a browser
 
@@ -316,7 +410,7 @@ windows that belong to another one are never offered.
 ## Hiding
 
 What a screen shows of the bar is one of four things (`Side` in `shell/overlay.rs`): all of it, only the pill, only a panel in the middle
-of the screen, or nothing. A pure function decides, from whether the bar is unwanted there (a full-screen window, the setting, a window that
+of the screen, or nothing. What is new and short messages are not part of it and only keep the window there. A pure function decides, from whether the bar is unwanted there (a full-screen window, the setting, a window that
 reaches it), whether the pointer called it back, whether something of it is open, and whether the pill has something to say.
 
 - A pill that comes out alone takes the middle of the screen itself, or the end of the bar it is at, and slides to its place in the row if the
@@ -352,6 +446,8 @@ one of them at most). `core/layout.rs` places them.
 - When there is not enough room, the apps take fewer places first, down to four. Then islands go: those that are read before those that are clicked, and
   of these the one furthest from the pill. The pill, the apps and the clock always stay.
 - A panel that grows out of an island at an end opens towards the middle, and moves only those it touches.
+- Start comes out of the middle of the screen, from the apps or else from the pill, whichever is in the middle row. When neither is, it opens above the
+  middle of the bar. When the bar was hidden it comes straight up there, wherever the pointer is.
 - A dragged island goes to the place that would be closest to where it is held (`drop_at`). That is worked out from the pointer alone, not from what the
   bar looks like in the meantime, or a wide island would jump to and fro.
 - Out in a corner of the screen a click means the island next to it.
@@ -515,13 +611,31 @@ question itself has changed the file. Then the icon of the app is shown instead 
 The same text can say where a click leads. An address that anybody can open is opened; what only the sender understands is not guessed at, and the app
 comes forward instead. A message never puts a window away, as a click on the icon does.
 
-New ones show in the pill or on a card in a corner. The card lies below whatever is open, and login codes stay in the pill. Whether others see the
+New ones have an island of their own in a gap of the bar (`What::News`), and nobody moves for it. `layout::gap_for` takes the free stretch closest to the
+end where Windows tells its news; without one the island lies right above the bar there, and it stays where it is for as long as that is free. The
+same goes for login codes, screenshots and downloads. Whoever wants them in the pill can have that (`alerts.in_gap`), or notifications on a card in a
+corner. The card lies below whatever is open. The Snipping Tool tells about its screenshot too, sometimes before the picture is here, so what it says
+waits for a moment and is left out if the picture comes.
+
+The volume, the brightness, the language of the keyboard and hints are short messages (`State::short`). They have glass of their own above the middle of
+the lower edge, always at the same height, so it makes no difference whether the bar is there or something is full screen. They take no clicks. They can
+also be in the pill, or where notifications are (`alerts.short`).
+
+Whether others see the
 screen is only asked when there is something to tell (`platform/privacy.rs`): Windows knows about presentations, screens that show the same, and programs that
 take the picture through it. Those that take it from the graphics card go unnoticed.
 
 All banners of Windows share one window. To hide them, it is moved below the screens each time it shows (`platform/wins.rs`). Windows gives it a new
-place for the next one, so there is nothing to undo, however Smooth ends. A banner with something to answer keeps its place, and so does one that no
-new notification explains.
+place for the next one, so there is nothing to undo, however Smooth ends. It is known by its
+name, which Windows has in one of its own files, because mods change its size. A banner with something to answer keeps its place, and so does one
+that no new notification explains.
+
+A notification can be pushed away, all of it with its glass. One that shows on the bar comes out on glass of its own, looking the same
+(`State::pulled`). If that was the pill, it goes back to what it showed and keeps its place on the bar free. It is moved without a spring, so it stays under the
+pointer. `core/swipe.rs` decides once it is let go: thrown or pulled far enough to a side it is next to it leaves, with the speed of the hand; carried to
+another corner, or back to the bar, it stays there, and so do all that follow; anything else returns. What is held does not run out, the next one waits, and
+it is no click any more. Two fingers on a touchpad arrive as a wheel that never says when it ends, so silence is the end, and what still comes after
+something has left is thrown away.
 
 ## Calendars
 
@@ -607,9 +721,9 @@ In `%LOCALAPPDATA%\Smooth` (or the folder in `SMOOTH_HOME`):
 | | |
 |---|---|
 | `config.toml` | settings; read again when somebody else changes it; a wrong value falls back alone, an unreadable file is kept as `config.broken.toml` |
-| `todos.json`, `events.json`, `stash.json`, `screen.json` | your data; `stash.json` is sealed |
+| `todos.json`, `events.json`, `screen.json` | your data |
 | `habits.json` | what was chosen in the search for which letters: the last 400, only apps, tools and pages of the settings |
-| `stash` | the pictures that were copied |
+| `stash` | the pictures that were copied, sealed; there only while the program runs |
 | `taskbar.txt` | there only while the taskbar is hidden |
 | `timer.json` | there only during an update: the timer that was running |
 | `update.json` | which version ran last, and which one you have been told about |
@@ -622,7 +736,7 @@ Every file is written next to the old one and then swapped in, so a power cut le
 
 - `smooth --try` starts beside the taskbar and takes no keys.
 - `smooth --render <view> out.png [light] [pl|ru] [scale=1.5] [scroll=300] [set=status.seconds=true] [wall=picture.jpg]` paints one view with made-up data and no window: `bar`, `home`,
-  `month`, `calendar`, `notes`, `notes-many`, `note`, `start`, `start-insert`, `start-new-folder`, `start-folders`, `start-folder`, `start-rename`, `search`, `clips`, `clips-pictures`, `clips-large`, `shot`, `quick`, `wifi`, `sound`, `weather`, `switcher`, `settings-look`, `widget-ai`, `pill-timer`, `pill-weather`, `pill-music-lyrics`, `lyrics`, `bar-quiet`, `update`, `updating`…
+  `month`, `calendar`, `notes`, `notes-many`, `note`, `start`, `start-insert`, `start-new-folder`, `start-folders`, `start-folder`, `start-rename`, `search`, `clips`, `clips-pictures`, `clips-large`, `shot`, `quick`, `wifi`, `sound`, `weather`, `switcher`, `overview`, `settings-look`, `widget-ai`, `pill-timer`, `pill-weather`, `pill-music-lyrics`, `news-toast`, `short-volume`, `lyrics`, `bar-quiet`, `update`, `updating`…
 - `smooth --render layers <folder> <view>…` takes views apart: the content without the glass, icons on their own, and `layers.json` with where it all goes.
   Views can have a value there, such as `pill-volume:0.4` or `search:timer 10`. Pictures and the film are put together from these.
 - `SMOOTH_HOME` is the data folder. Two copies with different folders can run at once.
@@ -633,4 +747,5 @@ Every file is written next to the old one and then swapped in, so a power cut le
 
 - An assistant to chat with: not before 1.0. It needs keys, a renderer for answers, and a good reason to be in a shell.
 - Updates that install themselves: a shell should not restart in the middle of something.
-- Replacing Win+Tab and virtual desktops: Windows has no public interface for them, so the island uses the shortcuts of Windows.
+- Moving windows from one virtual desktop to another: Windows lets a program do that with its own windows only. Everything else about desktops goes by the
+  shortcuts of Windows.

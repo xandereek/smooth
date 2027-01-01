@@ -43,6 +43,8 @@ pub static DOCUMENTS: Turn = Turn(AtomicU64::new(0));
 
 /// Everything that arrives from other threads. A number in front is the turn it belongs to.
 pub enum Msg {
+    /// The next song: title, artist and cover.
+    After(Option<(String, String, Option<std::sync::Arc<os::image::Pixels>>)>),
     /// What is pinned in the Start menu of Windows, if it tells.
     StartPins(Option<Vec<smooth_core::tasks::Shortcut>>),
     Key(os::keys::Key),
@@ -58,12 +60,16 @@ pub enum Msg {
     /// A Bluetooth device has connected or left.
     Device,
     Screens(Vec<os::power::Screen>),
+    /// Whether Smooth starts with Windows.
+    Autostart(bool),
     Schemes((Option<os::power::Mode>, Vec<os::power::Plan>)),
     InUse(os::privacy::InUse),
     /// Windows is in Xbox mode, or no longer.
     Xbox(bool),
     Keyboard(os::keyboard::Now),
     Desks(os::desks::Desks),
+    /// Whether Windows has closed the one it was asked to.
+    DeskClosed(bool),
     Notes(os::notify::Event),
     Tray(os::tray::Event),
     Numbers(os::badges::Numbers),
@@ -125,6 +131,10 @@ pub enum Msg {
     /// The desktop picture of every screen, the accent colour of the main one, blurred pictures for wallpaper glass,
     /// and unblurred half-res pictures for Liquid Glass wallpaper/fallback mode.
     Wallpaper(Vec<(isize, Pixels)>, Option<Color>, Vec<(isize, Pixels)>, Vec<(isize, Pixels)>),
+    /// The compositor has begun with what was changed.
+    Started,
+    /// Where the icons on the desktop are.
+    DesktopIcons(Vec<[i32; 4]>),
     /// The wallpaper may have changed.
     DesktopChanged,
     Wallpapers(Vec<String>),
@@ -140,8 +150,8 @@ pub enum Msg {
     Kept(Result<(), String>),
     /// Settings from such a file; `None` if there are none in it.
     Loaded(Option<Box<Config>>),
-    /// Colour under the pointer while picking; `true` when it was clicked.
-    Picked(Option<(Color, i32, i32, bool)>),
+    /// A colour was picked from the screen.
+    Picked(Color),
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -158,6 +168,9 @@ impl Link {
     }
     pub fn send(&self, m: Msg) {
         let _ = self.tx.send(m);
+        self.wake();
+    }
+    pub fn wake(&self) {
         // One wake-up is enough for any number of messages.
         if !self.woken.swap(true, SeqCst) {
             unsafe {
@@ -351,6 +364,12 @@ pub fn words(link: &Link, path: String) {
     thread("words", move || link.send(Msg::Words(os::ocr::read(&path).map(|l| read_text(&l)).map_err(|e| e.message()))));
 }
 
+/// What comes after the song that plays.
+pub fn after(link: &Link, exe: String) {
+    let link = link.clone();
+    thread("next song", move || link.send(Msg::After(os::player::after(&exe))));
+}
+
 /// Measures the computer when asked. `None`: nobody looks any more.
 pub fn stats(link: &Link) -> Sender<Option<os::stats::Ask>> {
     let (tx, rx) = channel::<Option<os::stats::Ask>>();
@@ -417,6 +436,18 @@ pub fn apps(link: &Link, folders: bool) {
 pub fn drives(link: &Link) {
     let link = link.clone();
     thread("drives", move || link.send(Msg::Drives(os::drives::list())));
+}
+static ICONS: AtomicBool = AtomicBool::new(false);
+/// One look after the other: Explorer may take its time.
+pub fn desktop_icons(link: &Link) {
+    let link = link.clone();
+    if !ICONS.swap(true, SeqCst) {
+        thread("desktop icons", move || {
+            let icons = os::deskicons::all();
+            ICONS.store(false, SeqCst);
+            link.send(Msg::DesktopIcons(icons))
+        });
+    }
 }
 pub fn eject(link: &Link, d: os::drives::Drive) {
     let link = link.clone();
@@ -845,6 +876,16 @@ static LOOK: AtomicU64 = AtomicU64::new(0);
 /// The longer side of the small picture of a desktop.
 const SMALL: f32 = 480.0;
 /// `screens`: all with a bar, the main one first, as id, x, y, width, height. `blur`/`sharp`: whether glass needs blurred or raw pictures.
+/// Find out whether Smooth starts with Windows. `mend`: and put right what is not as it should be.
+pub fn autostart(link: &Link, mend: bool) {
+    let link = link.clone();
+    thread("autostart", move || {
+        if mend {
+            crate::install::mend_autostart();
+        }
+        link.send(Msg::Autostart(crate::install::autostart()));
+    });
+}
 pub fn wallpaper(link: &Link, screens: Vec<(isize, i32, i32, i32, i32)>, blur: bool, sharp: bool) {
     let link = link.clone();
     let turn = LOOK.fetch_add(1, SeqCst) + 1;

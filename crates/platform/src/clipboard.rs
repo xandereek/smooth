@@ -69,20 +69,21 @@ const PNG: PCWSTR = w!("PNG");
 /// # Safety
 /// `g` must be a live handle.
 pub unsafe fn text_in(g: HGLOBAL) -> Option<String> {
-    let b = unsafe { copy(g) }?;
+    // No more of it than could be kept: somebody may have copied half a gigabyte.
+    let b = unsafe { copy(g, LONGEST * 2) }?;
     let t = crate::util::text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>());
     (!t.trim().is_empty() && t.len() < LONGEST).then_some(t)
 }
 fn bytes(format: u32) -> Option<Vec<u8>> {
-    unsafe { copy(HGLOBAL(GetClipboardData(format).ok()?.0)) }
+    unsafe { copy(HGLOBAL(GetClipboardData(format).ok()?.0), usize::MAX) }
 }
-unsafe fn copy(g: HGLOBAL) -> Option<Vec<u8>> {
+unsafe fn copy(g: HGLOBAL, most: usize) -> Option<Vec<u8>> {
     unsafe {
         let p = GlobalLock(g) as *const u8;
         if p.is_null() {
             return None;
         }
-        let v = std::slice::from_raw_parts(p, GlobalSize(g)).to_vec();
+        let v = std::slice::from_raw_parts(p, GlobalSize(g).min(most)).to_vec();
         let _ = GlobalUnlock(g);
         Some(v)
     }
@@ -128,6 +129,8 @@ fn secret() -> bool {
     named(w!("ExcludeClipboardContentFromMonitorProcessing")).is_some()
         || named(w!("Clipboard Viewer Ignore")).is_some()
         || named(w!("CanIncludeInClipboardHistory")).and_then(bytes).is_some_and(|b| b.first() == Some(&0))
+        // What is chosen from the list is copied anew, and Windows would send it to other devices then.
+        || named(w!("CanUploadToCloudClipboard")).and_then(bytes).is_some_and(|b| b.first() == Some(&0))
         // A page cannot mark anything as secret, but Chrome, Edge and the like leave its address.
         || named(w!("Chromium internal source URL")).and_then(bytes).is_some_and(|b| from_passwords(&b))
 }
@@ -183,6 +186,10 @@ fn dib(b: &[u8]) -> Option<Pixels> {
         let h = std::ptr::read_unaligned(b.as_ptr() as *const BITMAPINFOHEADER);
         let (w, rows) = (h.biWidth, h.biHeight.unsigned_abs());
         if h.biSize < 40 || w <= 0 || rows == 0 || w > 20_000 || rows > 20_000 || w as usize * rows as usize > crate::image::MOST_PIXELS || !matches!(h.biBitCount, 8 | 16 | 24 | 32) {
+            return None;
+        }
+        // Of anything packed only the program that wrote it says how long it is, and Windows might read on behind its end.
+        if h.biCompression != BI_RGB.0 && h.biCompression != BI_BITFIELDS.0 {
             return None;
         }
         let colors = if h.biBitCount <= 8 {
@@ -301,6 +308,29 @@ mod tests {
         let want = [[255, 255, 255, 255], [127, 127, 255, 255], [255, 0, 0, 255]];
         assert_eq!((back.w, back.h), (3, 2));
         assert_eq!(back.bgra, want.into_iter().chain([[0, 0, 0, 255]; 3]).flatten().collect::<Vec<u8>>());
+    }
+    #[test]
+    fn a_text_that_is_too_long_is_not_read_to_its_end() {
+        let read = |t: &[u16]| unsafe {
+            let g = GlobalAlloc(GMEM_FIXED, t.len() * 2).unwrap();
+            std::ptr::copy_nonoverlapping(t.as_ptr(), g.0 as *mut u16, t.len());
+            let r = (text_in(g), copy(g, LONGEST * 2).unwrap().len());
+            let _ = GlobalFree(Some(g));
+            r
+        };
+        assert_eq!(read(&vec![65; LONGEST * 3]), (None, LONGEST * 2));
+        // A short one may lie in a large block.
+        let mut roomy = vec![0; LONGEST * 3];
+        roomy[..2].fill(65);
+        assert_eq!(read(&roomy).0.as_deref(), Some("AA"));
+    }
+    #[test]
+    fn a_packed_bitmap_is_not_read() {
+        // It says to be longer than it is.
+        let h = BITMAPINFOHEADER { biSize: 40, biWidth: 4, biHeight: 4, biPlanes: 1, biBitCount: 8, biCompression: BI_RLE8.0, biSizeImage: 1 << 20, ..Default::default() };
+        let mut b = unsafe { std::slice::from_raw_parts(&h as *const _ as *const u8, 40) }.to_vec();
+        b.resize(40 + 256 * 4 + 16, 0);
+        assert_eq!(dib(&b), None);
     }
     #[test]
     fn many_files_are_kept_whole_or_not_at_all() {

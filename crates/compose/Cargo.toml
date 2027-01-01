@@ -13,3 +13,4 @@ smooth-motion.workspace = true
 windows.workspace = true
 windows-core.workspace = true
 windows-numerics.workspace = true
+windows-collections.workspace = true

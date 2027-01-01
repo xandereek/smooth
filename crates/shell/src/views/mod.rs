@@ -5,6 +5,7 @@ pub mod home;
 pub mod marks;
 pub mod menu;
 pub mod note;
+mod preview;
 pub mod quick;
 pub mod settings;
 pub mod start;
@@ -16,6 +17,7 @@ pub mod widgets;
 use crate::state::*;
 use crate::ui::{Ctx, Ui};
 use smooth_compose::painter::Shared;
+use smooth_core::config::Look;
 
 /// Parts of the state. A view is painted again only when one of its parts changed.
 pub mod topic {
@@ -82,7 +84,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Menu(Menu::Desktops) => tr("Virtual desktops").into(),
         What::Menu(_) => tr("Menu").into(),
         What::Tip(t) => t.clone(),
-        What::Note => tr("Notifications").into(),
+        What::Note | What::News | What::Short => tr("Notifications").into(),
         What::MediaKeys => tr("Music").into(),
         What::Island(i) | What::Widget(i) => settings::island_name(*i).into(),
     }
@@ -118,16 +120,18 @@ pub fn topics(w: &What) -> u32 {
         What::Shot => PILL | LISTS | ICONS | VIEW,
         What::Update => UPDATE | VIEW,
         What::Switcher => VIEW | ICONS | EDIT,
-        What::Quick(_) => SOUND | NET | POWER | PRIVACY | TRAY | ICONS | VIEW | EDIT | TIMER,
+        What::Quick(_) => MEDIA | SOUND | NET | POWER | PRIVACY | TRAY | ICONS | VIEW | EDIT | TIMER,
         What::Weather => WEATHER | VIEW,
-        What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
+        What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA | VIEW,
         What::Carried(_) => APPS | ICONS,
         What::Menu(Menu::Keyboard) => VIEW | KEYBOARD,
         What::Menu(Menu::Desktops) => VIEW | APPS,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
         What::Note => NOTES | ICONS,
-        What::MediaKeys => MEDIA | PILL,
+        What::Short => PILL | SOUND | KEYBOARD | ICONS,
+        What::News => PILL | SOUND | NOTES | ICONS | LISTS | KEYBOARD,
+        What::MediaKeys => MEDIA | PILL | SOUND,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | PLAYERS,
     }
 }
@@ -161,27 +165,31 @@ pub fn change(old: &Key, new: &Key) -> Change {
     }
 }
 
+fn told(st: &State, p: Pill) -> String {
+    match p {
+        // The next song comes in on the same page.
+        Pill::Media => "m".into(),
+        Pill::Shot => format!("s{}", st.shot.map_or(0, |s| s.id)),
+        Pill::Toast => st.toast.as_ref().map_or(String::new(), |t| format!("t{}{}", t.note.id, t.note.title)),
+        Pill::Hint => st.hint.as_ref().map_or(String::new(), |h| format!("h{}{}", h.what, h.how)),
+        Pill::Idle => format!("{:?}", st.cfg.pill.at_rest),
+        p => format!("{p:?}"),
+    }
+}
 pub fn key(st: &State, w: &What, monitor: isize) -> Key {
     use smooth_core::config::Island as I;
     let (shell, content) = match w {
         What::Island(I::Pill) => (
+            told(st, st.pill(monitor)),
             match st.pill(monitor) {
-                Pill::Media => format!("m{}", st.track.as_ref().map_or("", |t| t.title.as_str())),
-                Pill::Shot => format!("s{}", st.shot.map_or(0, |s| s.id)),
-                Pill::Toast => st.toast.as_ref().map_or(String::new(), |t| format!("t{}{}", t.note.id, t.note.title)),
-                Pill::Hint => st.hint.as_ref().map_or(String::new(), |h| format!("h{}{}", h.what, h.how)),
-                Pill::Idle => format!("{:?}", st.cfg.pill.at_rest),
-                p => format!("{p:?}"),
-            },
-            match st.keys {
-                _ if st.pill(monitor) != Pill::Media => String::new(),
-                Some(k) if k.monitor == monitor && !st.cfg.pill.keys_pill => "keys".into(),
-                _ if bar::singing(st) => "words".into(),
+                Pill::Media => format!("{}{}", st.keys_within(monitor), bar::singing(st)),
                 _ => String::new(),
             } + if st.pill_lies(monitor) { " lies" } else { "" },
         ),
         What::Island(i) => (format!("{i:?}"), String::new()),
-        What::Note => (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}", t.note.id, t.note.title)), String::new()),
+        What::Short => (st.alone().map_or(String::new(), |p| told(st, p)), String::new()),
+        What::News => (st.news(monitor).map_or(String::new(), |p| told(st, p)), String::new()),
+        What::Note => (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}", t.note.id, t.note.title)), st.pulled(monitor).is_some().to_string()),
         What::Home => ("home".into(), format!("{:?}", st.tab)),
         What::Player => ("player".into(), (st.tab == Tab::Lyrics).to_string()),
         What::Clips => (format!("clips{}", st.peek), format!("{:?}", st.sort)),
@@ -212,36 +220,39 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Switcher => switcher::size(st, ctx),
         What::Quick(q) => quick::size(st, ctx, *q),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
-        What::Carried(_) => widgets::PREVIEW,
+        What::Carried(h) => widgets::carried_size(st, *h),
         What::Menu(m) => menu::size(st, sh, ctx, m),
-        What::Note => note::size(st, sh),
-        What::MediaKeys => bar::MEDIA_KEYS_SIZE,
-        What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(640.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
+        What::Note => note::size(st, sh, ctx.monitor),
+        What::News => bar::news_size(st, sh, ctx),
+        What::Short => bar::short_size(st, sh, ctx),
+        What::MediaKeys => bar::media_keys_size(st),
+        What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(640.0).ceil() + 22.0, 30.0),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
     }
 }
 
-/// Whether one simply takes the place of the other, as colours under a moving pointer do.
-pub fn flows(a: &What, b: &What) -> bool {
-    matches!((a, b), (What::Tip(a), What::Tip(b)) if swatch(a).is_some() && swatch(b).is_some())
+/// The place for notifications at the end of the bar, in words.
+pub fn above_the_bar(st: &State) -> &'static str {
+    if st.cfg.bar.edge == smooth_core::config::Edge::Bottom {
+        smooth_core::i18n::tr("Above the bar")
+    } else {
+        smooth_core::i18n::tr("Next to the bar")
+    }
 }
-/// A tip that names a colour shows it too.
-fn swatch(t: &str) -> Option<smooth_core::color::Color> {
-    t.starts_with('#').then(|| smooth_core::color::Color::parse(t)).flatten()
-}
-
 /// Corner radius of glass of that size.
 pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
+    // As they are unless somebody wants them rounder or less round. The small ones are round all the way then.
     let round = match what {
-        What::Island(_) | What::MediaKeys => (w.min(h) / 2.0).min(24.0),
+        What::Switcher if st.stays => return 0.0,
+        What::Island(_) | What::News | What::MediaKeys | What::Tip(_) | What::Note => 24.0,
         What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) => 18.0,
-        What::Carried(_) => 15.0,
-        What::Tip(_) => 11.0,
-        What::Widget(_) | What::Weather | What::Calendar | What::Windows(_) | What::Note => 24.0,
-        _ => 28.0,
+        What::Windows(_) | What::Carried(_) => 26.0,
+        What::Short => h / 2.0,
+        What::Quick(_) | What::Home => 40.0,
+        _ => 34.0,
     };
-    round * st.cfg.look.corners / 100.0
+    (round * st.cfg.look.corners / Look::default().corners).min(w.min(h) / 2.0)
 }
 
 pub fn draw(ui: &mut Ui, w: &What) {
@@ -261,15 +272,10 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),
         What::Note => note::draw(ui),
-        What::MediaKeys => bar::media_keys(ui),
-        What::Tip(t) => {
-            let mut a = ui.p.area();
-            if let Some(c) = swatch(t) {
-                a.cut_left(9.0);
-                ui.p.fill(a.cut_left(16.0).center(16.0, 16.0), 5.0, c);
-            }
-            ui.center(t, a.inset(6.0, 0.0), 12.5, 400, ui.c.text)
-        }
+        What::News => bar::draw_news(ui),
+        What::Short => bar::draw_short(ui),
+        What::MediaKeys => bar::media_keys(ui, ui.p.area()),
+        What::Tip(t) => ui.center(t, ui.p.area().inset(6.0, 0.0), 12.5, 400, ui.c.text),
         What::Settings(p) => settings::draw(ui, *p),
         What::Welcome(n) => welcome::draw(ui, *n),
     }
@@ -277,6 +283,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
 
 pub use bar::singing;
 pub use home::{crowded_out, day, day_row};
+pub use widgets::shot_radius;
 /// The scrolled part, if `draw` declared one. The area is as wide as the window onto it.
 pub fn body(ui: &mut Ui, w: &What) {
     match w {
@@ -318,11 +325,10 @@ mod tests {
         assert_eq!(change(&home, &key(&st, &What::Settings(Page::General), 0)), Change::Page);
         let tip = |t: &str| What::Tip(t.into());
         assert_eq!(change(&key(&st, &tip("12 MB/s"), 0), &key(&st, &tip("13 MB/s"), 0)), Change::InPlace);
-        assert!(flows(&tip("#ff0000"), &tip("#ff0011")) && !flows(&tip("One icon"), &tip("Another")));
         let pill = |st: &State, monitor| key(st, &What::Island(smooth_core::config::Island::Pill), monitor);
         st.track = Some(crate::state::tests::track("player", true));
         let plain = pill(&st, 1);
-        st.keys = Some(Keys { monitor: 1, width: 200.0, hold: false });
+        st.keys = Some(Keys { monitor: 1, hold: false });
         assert_eq!((change(&plain, &pill(&st, 1)), change(&plain, &pill(&st, 2))), (Change::InPlace, Change::InPlace));
         st.cfg.pill.keys_pill = false;
         assert_eq!((change(&plain, &pill(&st, 1)), change(&plain, &pill(&st, 2))), (Change::Content, Change::InPlace));

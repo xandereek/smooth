@@ -70,6 +70,16 @@ Multiple people and AI assistants work on this repository. To avoid stepping on 
 - **Smart Clipboard (`Win+V`, still memory-only):** `Shift+Enter` pastes cleaned single-line plain text (`Act::PastePlain`); `crates/core/src/stash.rs` scrubs retiring/dropped clipboard text buffers in RAM via volatile zero writes (`scrub_string`), provides extended color parsing (`#rgb`, `#rrggbb`, `rgb(...)`) with one-click HEX/RGB/HSL chips, and offers one-click URL decoding, JSON pretty-printing, and Base64 decoding in `views/clips.rs` and `Menu::Stash`.
 - **Supercharged Start (`crates/core/src/convert.rs`, `crates/core/src/search.rs`, `crates/shell/src/search.rs`, `crates/shell/src/input.rs`):** instant unit & base converter (`100 km to mi`, `72 f to c`, `5'11" to cm`, `255 to hex`, etc.), instant default-browser web search (`Shift+Enter` on any query, `g`/`google <query>`, `? <query>`), `kill <app>` / `close <app>`, `todo <text>`, quick system commands (`empty bin`, `dark mode`, `light mode`, `night light`, `dnd`, `mute`, `airplane mode`, `ip`, `restart explorer`), and custom user shortcuts (`search.aliases` in `config.toml` and *Settings → Start and search*, preserved on settings reset).
 
+### J. What 0.8.3 brought (details in `docs/DESIGN.md`)
+Where this differs from an older paragraph above, this is what the code does now.
+- **Live glass:** `crates/compose/src/behind.rs` leaves our windows out per capture, so they stay visible in every share and recording. `win::exclude_from_dda()` is no longer used. Glass is drawn on a thread of its own and rests while nothing changes.
+- **Optics:** the lip shows what lies a little further inside. That stays monotonic (`nothing_is_upside_down_in_the_glass`); large panels are frosted more than the ~5.5 px above.
+- **Motion:** panels, Start, previews and Win+Tab grow out of what opened them and go back into it. Nothing may appear or vanish within one frame.
+- **Start** leaves the apps on the bar in place (`search.start_grows = "never"`); `"smart"` and `"always"` let the bar itself become Start, as before.
+- **Alerts:** `alerts.instead_of_banners` is on, or every notification shows twice.
+- **Search:** whole words count most, then beginnings. Commands from Section I come after an app that begins with what was typed.
+- **No test code in commits:** no made-up pointer, song or clock outside of `#[cfg(test)]`.
+
 ---
 
 ## 3. Intentional Fork Defaults (`crates/core/src/config.rs`)

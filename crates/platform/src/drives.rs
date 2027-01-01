@@ -88,7 +88,7 @@ fn device(number: u32) -> Option<u32> {
         (alone && u32::from_le_bytes(can.try_into().ok()?) & CM_DEVCAP_REMOVABLE.0 != 0).then_some(parent)
     }
 }
-fn property(get: impl Fn(&mut DEVPROPTYPE, Option<*mut u8>, &mut u32) -> Option<CONFIGRET>) -> Option<Vec<u8>> {
+pub(crate) fn property(get: impl Fn(&mut DEVPROPTYPE, Option<*mut u8>, &mut u32) -> Option<CONFIGRET>) -> Option<Vec<u8>> {
     let (mut kind, mut n, mut b) = (DEVPROPTYPE::default(), 1024, vec![0u8; 1024]);
     (get(&mut kind, Some(b.as_mut_ptr()), &mut n)? == CR_SUCCESS).then(|| {
         b.truncate(n as usize);

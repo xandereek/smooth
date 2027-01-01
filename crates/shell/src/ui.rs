@@ -1,6 +1,12 @@
 //! The controls. A view is a function that draws itself and says what can be clicked;
 //! anything that has to move is declared here and carried out by the compositor.
 use crate::state::*;
+use smooth_compose::parts::{Arc, Plate, KNOB};
+
+/// The knob of a thin line.
+const THIN: (f32, f32) = (20.0, 14.0);
+/// How much larger a knob is while it is held.
+const HELD: f32 = 1.6;
 use smooth_compose::reading::starts_rtl;
 use smooth_compose::{Align, Bitmap, Painter, TextStyle};
 use smooth_core::color::{Color, Palette};
@@ -41,7 +47,7 @@ pub mod g {
     pub const LEFT: char = '\u{E76B}';
     pub const DOWN: char = '\u{E70D}';
     pub const UP: char = '\u{E70E}';
-    pub const BACK: char = '\u{E72B}';
+    pub const BACK: char = LEFT;
     pub const FOLDER: char = '\u{E8B7}';
     pub const FILE: char = '\u{E8A5}';
     pub const GLOBE: char = '\u{E774}';
@@ -103,10 +109,19 @@ pub mod g {
     pub const QR: char = '\u{ED14}';
     pub const KEY: char = '\u{E8D7}';
     pub const STOP: char = '\u{E71A}';
-    pub const BATTERY: [char; 11] = ['\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}', '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}'];
-    pub const SAVER: [char; 11] = ['\u{E863}', '\u{E864}', '\u{E865}', '\u{E866}', '\u{E867}', '\u{E868}', '\u{E869}', '\u{E86A}', '\u{E86B}', '\u{EA94}', '\u{EA95}'];
-    pub const CHARGING: [char; 11] = ['\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}', '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}'];
+    // Filled, for where a sign has to be as heavy as a word.
+    pub const MOON_FULL: char = '\u{F1DB}';
+    pub const PLANE: char = '\u{EB4C}';
+    pub const MIC_FULL: char = '\u{F8B1}';
+    pub const GEAR: char = '\u{F8B0}';
+    pub const HALF: char = '\u{E7A1}';
+    pub const SHOT: char = '\u{F19D}';
 }
+
+/// How round a card is. The panel around it is rounder by the room between their edges, so both turn around the same point.
+pub const CARD: f32 = 18.0;
+/// The same for a larger piece of glass on a panel, such as a group of tiles or a notification.
+pub const MODULE: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -122,6 +137,8 @@ pub enum Role {
 #[derive(Clone)]
 pub struct Spot {
     pub r: Rect,
+    /// How far beyond that, sideways and up and down, the pointer still means it: gaps between keys belong to the nearer one.
+    pub reach: (f32, f32),
     pub act: Act,
     /// Right click.
     pub alt: Act,
@@ -142,6 +159,14 @@ pub struct Spot {
     pub take: Option<u64>,
     /// The sprite that gives way when this is pressed.
     pub pic: Option<String>,
+    /// The picture in it that rises when it is pointed at, and where that is painted.
+    pub icon: Option<(Rect, IconRef)>,
+}
+
+impl Spot {
+    pub fn takes(&self, x: f32, y: f32) -> bool {
+        self.r.inset(-self.reach.0, -self.reach.1).contains(x, y)
+    }
 }
 
 /// A picture that keeps its identity between redraws, so it can glide to its new place.
@@ -226,6 +251,88 @@ impl PartialEq for Drawn {
     }
 }
 
+/// Something about the song that plays. When another one takes its place it is not painted over: the next comes in from the
+/// side as the old one leaves.
+#[derive(Clone)]
+pub struct Moving {
+    pub key: &'static str,
+    pub r: Rect,
+    pub look: Look,
+}
+#[derive(Clone)]
+pub enum Look {
+    /// With its corner radius. It is a little smaller while nothing plays.
+    Cover { picture: Rc<Bitmap>, radius: f32, playing: bool },
+    /// `runs`: too long for its place, so it passes by.
+    Line { text: String, style: TextStyle, runs: bool },
+    /// The sign on a button, its size and colour. `way`: where it points, if it is one that skips.
+    Sign { glyph: char, size: f32, color: Color, way: f32 },
+}
+impl PartialEq for Look {
+    fn eq(&self, o: &Self) -> bool {
+        match (self, o) {
+            (Look::Cover { picture: a, radius: b, .. }, Look::Cover { picture: x, radius: y, .. }) => Rc::ptr_eq(a, x) && b == y,
+            (Look::Line { text: a, style: b, runs: c }, Look::Line { text: x, style: y, runs: z }) => (a, b, c) == (x, y, z),
+            (Look::Sign { glyph: a, size: b, color: c, .. }, Look::Sign { glyph: x, size: y, color: z, .. }) => (a, b, c) == (x, y, z),
+            _ => false,
+        }
+    }
+}
+impl Look {
+    /// How large a cover is while the music rests.
+    pub const RESTING: f32 = 0.86;
+    pub fn draw(&self, p: &Painter, r: Rect) {
+        match self {
+            Look::Cover { picture, radius, .. } => p.image(picture, r, *radius, 1.0),
+            Look::Line { text, style, .. } => p.text(text, r, *style),
+            Look::Sign { glyph, size, color, .. } => p.icon(*glyph, r, *size, *color),
+        }
+    }
+    /// Whether it stands for something else now, and does not merely look different.
+    pub fn news(&self, was: &Look) -> bool {
+        match (self, was) {
+            (Look::Cover { picture: a, .. }, Look::Cover { picture: b, .. }) => !Rc::ptr_eq(a, b),
+            (Look::Line { text: a, .. }, Look::Line { text: b, .. }) => a != b,
+            (Look::Sign { glyph: a, .. }, Look::Sign { glyph: b, .. }) => a != b,
+            _ => false,
+        }
+    }
+}
+
+/// Something that glides when it is elsewhere the next time, such as what lies behind a choice or the knob of a slider.
+#[derive(Clone)]
+pub struct Glide {
+    /// It is the same one for as long as it is called that.
+    pub key: String,
+    /// All of its room.
+    pub r: Rect,
+    pub plates: Vec<Plate>,
+    pub arc: Option<Arc>,
+    /// It also glides when only its place on the page is another one, as the keys beside it do.
+    pub goes_along: bool,
+    /// What is on the plates.
+    pub ink: Option<Ink>,
+    pub grows: Grows,
+}
+pub type Ink = Rc<dyn Fn(&mut Painter)>;
+/// How something comes to its value when its page opens.
+#[derive(Clone, PartialEq)]
+pub enum Grows {
+    /// It is there.
+    No,
+    /// From these plates, and an arc from twelve o'clock.
+    From(Vec<Plate>),
+    /// What is painted comes to light the way one reads.
+    Across,
+}
+impl Glide {
+    /// As it is before it grows.
+    pub fn start(&self) -> Glide {
+        let plates = if let Grows::From(p) = &self.grows { p.clone() } else { self.plates.clone() };
+        Glide { plates, arc: self.arc.map(|a| Arc { value: 0.0, ..a }), ..self.clone() }
+    }
+}
+
 /// Everything a view declares besides what it paints.
 #[derive(Default, Clone)]
 pub struct Out {
@@ -241,6 +348,8 @@ pub struct Out {
     pub caret: Option<Rect>,
     /// The selection frame; it glides between places.
     pub ring: Option<(Rect, f32)>,
+    /// It is a plate behind what is chosen, and no outline around it.
+    pub plate: bool,
     pub sprites: Vec<Sprite>,
     pub wave: Option<(Rect, Color)>,
     pub thumbs: Vec<(isize, Rect)>,
@@ -248,18 +357,39 @@ pub struct Out {
     pub marquee: Option<(Rect, String, TextStyle)>,
     /// A line that changes now and then, as the words of a song do: each gives way to the next.
     pub verse: Option<(Rect, String, TextStyle)>,
+    pub moving: Vec<Moving>,
+    pub glides: Vec<Glide>,
+    /// The rows of a list where some come and go: what each is called, where it begins and how high it is.
+    pub rows: Vec<(String, f32, f32)>,
     /// What belongs in the middle of the scrolled part.
     pub centre: Option<Rect>,
     /// Text fields: where the text starts, how wide it is, its size.
     pub edits: Vec<(Field, Rect, f32)>,
 }
 impl Out {
+    /// What is on the page: what it is called and where it is.
+    pub fn places(&self) -> Vec<(&str, Rect)> {
+        let spots = self.spots.iter().map(|s| (s.label.as_str(), s.r));
+        let glides = self.glides.iter().map(|g| (g.key.as_str(), g.r));
+        let lists = self.body.iter().map(|b| ("body", b.0)).chain(self.day.iter().map(|b| ("day", b.0)));
+        spots.chain(glides).chain(lists).collect()
+    }
     /// The same on a page of width `w` that is laid out from right to left.
     fn mirror(&mut self, w: f32) {
         let flip = |r: &mut Rect| *r = r.mirror(w);
-        self.spots.iter_mut().for_each(|s| flip(&mut s.r));
+        self.spots.iter_mut().for_each(|s| {
+            flip(&mut s.r);
+            s.icon.iter_mut().for_each(|i| flip(&mut i.0));
+        });
         self.sprites.iter_mut().for_each(|s| flip(&mut s.r));
         self.thumbs.iter_mut().for_each(|t| flip(&mut t.1));
+        self.moving.iter_mut().for_each(|m| flip(&mut m.r));
+        self.glides.iter_mut().for_each(|g| {
+            flip(&mut g.r);
+            let from = if let Grows::From(p) = &mut g.grows { p.as_mut_slice() } else { &mut [] };
+            g.plates.iter_mut().chain(from).for_each(|p| flip(&mut p.r));
+            g.arc.iter_mut().for_each(|a| a.at.0 = w - a.at.0);
+        });
         self.edits.iter_mut().for_each(|e| flip(&mut e.1));
         self.pin_cells.iter_mut().chain(&mut self.leaves).chain(&mut self.caret).chain(&mut self.centre).for_each(flip);
         self.body.iter_mut().chain(&mut self.day).chain(&mut self.ring).for_each(|b| flip(&mut b.0));
@@ -274,6 +404,12 @@ pub struct Ui<'a, 'p> {
     pub c: Palette,
     pub out: Out,
     pub ctx: Ctx,
+    /// What glides has a layer of its own, and is not to be painted.
+    pub gliding: Vec<String>,
+    /// The page opens: what grows is left out from the first.
+    pub opens: bool,
+    /// The pictures that have risen or still fly here, and where they really belong. They are not to be painted either.
+    pub risen: Vec<(Rect, IconRef)>,
 }
 
 /// What depends on the screen the view is on.
@@ -296,7 +432,7 @@ pub enum Kind {
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
         p.mirror(st.rtl);
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+        Ui { p, st, c: st.pal, out: Out::default(), ctx, gliding: vec![], opens: false, risen: vec![] }
     }
     /// What the view declared, where it really is on the page. Until then all places count from the side where one begins to
     /// read; whoever paints afterwards means the real ones too.
@@ -334,31 +470,96 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.p.text(s, rect(r.x, r.y, r.w, h.min(r.h) + 1.0), TextStyle { size, weight: 400, align: Align::Left, color, wrap: true });
         h
     }
+    /// What belongs together, on a part of the panel that is a little lighter.
     pub fn card(&self, r: Rect) {
-        self.plate(r, 16.0, self.c.card);
+        self.flat(r, CARD, self.c.card);
     }
-    /// A shape with a faint fill: a card, a field, a key.
+    /// A faint fill without an edge of its own: what things lie on or in. Only what can be pressed is a piece of glass.
+    pub fn flat(&self, r: Rect, radius: f32, col: Color) {
+        flat(self.p, &self.c, r, radius, col);
+    }
+    /// A piece of glass on the glass: a button, a tile, what is chosen.
     pub fn plate(&self, r: Rect, radius: f32, col: Color) {
         plate(self.p, &self.c, r, radius, col);
+    }
+    /// Glass in the accent colour, for what is on and for the key that matters.
+    pub fn tinted(&self, r: Rect, radius: f32) {
+        let a = self.c.accent;
+        self.p.fill_gradient(r, radius, &[(0.0, a.mix(Color::WHITE, 0.12)), (1.0, a)], false);
+        if self.c.edge.is_none() {
+            self.p.rim(r, radius, Color::WHITE.alpha(0.28));
+        }
     }
     /// The same for the one that is on.
     pub fn chosen(&self, r: Rect, radius: f32, strength: f32) {
         match self.c.edge {
             Some(_) => self.p.stroke(r.inset(1.0, 1.0), radius - 1.0, 2.0, self.c.accent),
-            None => self.p.fill(r, radius, self.c.accent.alpha(strength)),
+            None => {
+                self.p.fill(r, radius, self.c.accent.alpha(strength));
+                self.p.rim(r, radius, glint(&self.c));
+            }
         }
     }
-    /// The same in the colour of a song, fading towards the end of the line.
-    pub fn wash(&self, r: Rect, radius: f32, tint: Color, to: f32) {
-        match self.c.edge {
-            Some(_) => self.plate(r, radius, self.c.card),
-            None => self.p.fill_gradient(r, radius, &[(0.0, tint.alpha(0.26)), (1.0, tint.alpha(to))], true),
+    pub fn moving(&mut self, key: &'static str, r: Rect, look: Look) {
+        self.out.moving.push(Moving { key, r, look });
+    }
+    pub fn glide(&mut self, key: &str, r: Rect, plates: Vec<Plate>, ink: impl Fn(&mut Painter) + 'static) {
+        self.moves(Glide { key: key.into(), r, plates, goes_along: false, arc: None, ink: Some(Rc::new(ink)), grows: Grows::No });
+    }
+    fn moves(&mut self, mut g: Glide) {
+        // Two of a page may have the same name.
+        let again = self.out.glides.iter().filter(|o| o.key.trim_end_matches('\'') == g.key).count();
+        g.key += &"'".repeat(again);
+        if !self.gliding.contains(&g.key) && !(self.opens && g.grows != Grows::No) {
+            for q in &g.plates {
+                self.p.fill(q.r, q.radius, q.color);
+                self.p.rim(q.r, q.radius, q.rim);
+            }
+            if let Some(a) = g.arc {
+                self.p.arc(a.at.0, a.at.1, a.radius, a.width, 0.0, a.value, a.color);
+            }
+            if let Some(ink) = &g.ink {
+                ink(self.p);
+            }
         }
+        self.out.glides.push(g);
+    }
+    /// Plates that show a value. They grow from `from` when the page opens, and glide to the next value.
+    pub fn grow(&mut self, key: &str, r: Rect, plates: Vec<Plate>, from: Vec<Plate>, ink: Option<Ink>) {
+        self.moves(Glide { key: key.into(), r, plates, goes_along: false, arc: None, ink, grows: Grows::From(from) });
+    }
+    /// A graph. It draws itself the way one reads when the page opens. `r`: all of its room.
+    pub fn graph(&mut self, key: &str, r: Rect, ink: impl Fn(&mut Painter) + 'static) {
+        self.moves(Glide { key: key.into(), r, plates: vec![], goes_along: false, arc: None, ink: Some(Rc::new(ink)), grows: Grows::Across });
+    }
+    /// A bar that is filled as far as `v`.
+    pub fn level(&mut self, key: &str, bar: Rect, v: f32, col: Color, track: Color) {
+        self.p.fill(bar, bar.h / 2.0, track);
+        if v > 0.0 {
+            let full = |v: f32| vec![bare(rect(bar.x, bar.y, (bar.w * v.min(1.0)).max(bar.h), bar.h), col)];
+            self.grow(key, bar, full(v), full(0.0), None);
+        }
+    }
+    /// A ring that is filled as far as `v`, around the middle of `r`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ring(&mut self, key: &str, r: Rect, radius: f32, width: f32, v: f32, col: Color, track: Color) {
+        let (x, y) = (r.cx(), r.cy());
+        self.p.arc(x, y, radius, width, 0.0, 1.0, track);
+        let arc = Arc { at: (x, y), radius, width, value: v.clamp(0.0, 1.0), color: col };
+        let side = radius * 2.0 + width + 2.0;
+        self.moves(Glide { key: key.into(), r: r.center(side, side), plates: vec![], goes_along: false, arc: Some(arc), ink: None, grows: Grows::From(vec![]) });
+    }
+    /// A key of the music. Its sign moves when it is pressed, or turns into another one.
+    pub fn song_key(&mut self, key: &'static str, r: Rect, glyph: char, way: f32, label: &str, act: Act) {
+        self.moving(key, r, Look::Sign { glyph, size: 15.0, color: self.c.dim, way });
+        let s = self.spot(r, label, r.h / 2.0, act);
+        s.tip = Some(label.into());
     }
     /// Make an area clickable.
     pub fn spot(&mut self, r: Rect, label: &str, glow: f32, act: Act) -> &mut Spot {
         self.out.spots.push(Spot {
             r,
+            reach: (0.0, 0.0),
             act,
             alt: Act::None,
             label: label.into(),
@@ -370,11 +571,18 @@ impl<'a, 'p> Ui<'a, 'p> {
             drag: None,
             take: None,
             pic: None,
+            icon: None,
         });
         self.out.spots.last_mut().unwrap()
     }
+    /// The last `n` spots mean a little more than what is seen of them.
+    pub fn reach(&mut self, n: usize, by: (f32, f32)) {
+        self.out.spots.iter_mut().rev().take(n).for_each(|s| s.reach = by);
+    }
     pub fn icon_button(&mut self, r: Rect, glyph: char, label: &str, act: Act) -> &mut Spot {
-        self.p.icon(glyph, r, 15.0, self.c.dim);
+        // An arrow and a cross are nothing but lines, and look larger than they are.
+        let size = if matches!(glyph, g::CLOSE | g::LEFT | g::RIGHT | g::UP | g::DOWN) { 12.0 } else { 16.0 };
+        self.p.icon(glyph, r, size, self.c.dim);
         let s = self.spot(r, label, r.h / 2.0, act);
         // Without words on it, it says them when pointed at.
         s.tip = Some(label.into());
@@ -386,11 +594,11 @@ impl<'a, 'p> Ui<'a, 'p> {
             Kind::Normal => (self.c.track, self.c.text),
             Kind::Quiet => (Color::BLACK.alpha(0.0), self.c.dim),
         };
-        let q = (r.h / 2.0).min(14.0);
-        if kind == Kind::Normal {
-            self.plate(r, q, bg);
-        } else {
-            self.p.fill(r, q, bg);
+        let q = r.h / 2.0;
+        match kind {
+            Kind::Normal => self.plate(r, q, bg),
+            Kind::Primary => self.tinted(r, q),
+            Kind::Quiet => {}
         }
         match glyph {
             Some(gl) if label.is_empty() => self.p.icon(gl, r, 14.0, fg),
@@ -407,37 +615,94 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// The whole row is interactive. Padding positions only the switch itself.
     pub fn toggle(&mut self, r: Rect, pad: f32, radius: f32, on: bool, label: &str, act: Act) {
-        self.draw_toggle(r, pad, on);
+        let t = rect(r.right() - pad - 48.0, r.cy() - 13.0, 48.0, 26.0);
+        if on {
+            self.p.fill(t, 13.0, self.c.accent);
+        } else {
+            self.flat(t, 13.0, self.c.track);
+        }
+        let (w, h) = KNOB;
+        let knob = rect(if on { t.right() - 3.0 - w } else { t.x + 3.0 }, t.cy() - h / 2.0, w, h);
+        self.glide(label, t, vec![bare(knob, self.knob(on))], |_| {});
         self.spot(r, label, radius, act).role = Role::Toggle(on);
     }
-    fn draw_toggle(&self, r: Rect, pad: f32, on: bool) {
-        let t = rect(r.right() - pad - 42.0, r.cy() - 12.0, 42.0, 24.0);
-        if on {
-            self.p.fill(t, 12.0, self.c.accent);
-        } else {
-            self.plate(t, 12.0, self.c.track);
+    /// White on either side, as it is what the finger moves. In a contrast theme it has to stand out from the track.
+    pub fn knob(&self, on: bool) -> Color {
+        match self.c.edge {
+            Some(_) if on => self.c.on_accent,
+            Some(_) => self.c.dim,
+            None => Color::WHITE,
         }
-        let x = if on { t.right() - 12.0 } else { t.x + 12.0 };
-        self.p.circle(x, t.cy(), 8.5, if on { self.c.on_accent } else { self.c.dim });
     }
-    /// A thick slider with an icon inside.
-    pub fn slider(&mut self, r: Rect, value: f32, glyph: Option<char>, label: &str, slide: Slide) -> &mut Spot {
+    /// The knob of a slider, from the lowest plate up. While somebody holds it, it is a large drop of clear glass: the line runs
+    /// through below it, its edge shines, and light falls on it from above.
+    fn grip(&self, r: Rect, held: bool) -> [Plate; 3] {
+        let c = self.c;
+        let solid = if c.edge.is_some() { c.text } else { Color::WHITE };
+        let held = held && c.edge.is_none();
+        let big = if held { r.center(r.w * HELD, r.h * HELD) } else { r };
+        let shine = rect(big.x + big.h * 0.32, big.y + 1.5, big.w - big.h * 0.64, big.h * 0.16);
+        [
+            bare(big.offset(0.0, if held { 2.5 } else { 1.0 }), Color::BLACK.alpha(if held { 0.10 } else { 0.18 })),
+            Plate { rim: Color::WHITE, ..bare(big, if held { Color::WHITE.alpha(0.16) } else { solid }) },
+            bare(shine, Color::WHITE.alpha(if held { 0.38 } else { 0.0 })),
+        ]
+    }
+    fn holds(&self, slide: &Slide) -> bool {
+        self.st.sliding && self.st.hot.as_ref() == Some(slide)
+    }
+    /// All the room of a line with a knob of this size, also of one that is held, and with its shade.
+    fn room_of(line: Rect, (w, h): (f32, f32)) -> Rect {
+        line.center(line.w + w * (HELD - 1.0) + 2.0, h * HELD + 4.0)
+    }
+    /// A line that is filled as far as `v`, with a knob where that is.
+    fn line(&mut self, key: &str, line: Rect, v: f32, (w, h): (f32, f32), held: bool) {
+        let x = line.x + w / 2.0 + (line.w - w) * v.clamp(0.0, 1.0);
+        self.flat(line, line.h / 2.0, self.c.track);
+        let accent = self.c.accent;
+        let plates = |x: f32| {
+            let knob = rect(x - w / 2.0, line.cy() - h / 2.0, w, h);
+            let mut all = vec![bare(rect(line.x, line.y, x - line.x, line.h), accent)];
+            all.extend(self.grip(knob, held));
+            all
+        };
+        let (now, from) = (plates(x), plates(line.x + w / 2.0));
+        self.grow(key, Self::room_of(line, (w, h)), now, from, None);
+    }
+    /// A thin line that is filled as far as `v`. A knob comes out of it while it is pointed at or dragged. `fixed`: from the
+    /// left in every language.
+    pub fn thin(&mut self, key: &str, line: Rect, v: f32, fixed: bool, slide: Option<&Slide>) {
+        let (c, (w, h)) = (self.c, THIN);
+        let hot = slide.is_some() && self.st.hot.as_ref() == slide;
+        let long = if v > 0.0 { (line.w * v).clamp(line.h, line.w) } else { 0.0 };
+        let knob =
+            if hot { rect(line.x + (line.w * v).clamp(w / 2.0, line.w - w / 2.0) - w / 2.0, line.cy() - h / 2.0, w, h) } else { rect(line.x + (long - line.h).max(0.0), line.y, line.h, line.h) };
+        let place = |r: Rect| if fixed { self.fixed(r, line) } else { r };
+        let seen = |c: Color| if hot { c } else { c.alpha(0.0) };
+        let held = slide.is_some_and(|s| self.holds(s));
+        let plates = |long: f32, knob: Rect| {
+            let mut all = vec![bare(line, c.text.alpha(0.2)), bare(place(rect(line.x, line.y, long, line.h)), c.text.alpha(0.88))];
+            let drop = self.grip(place(knob), held && hot);
+            all.extend(drop.map(|p| Plate { color: seen(p.color), rim: if c.dark { p.rim } else { Color::WHITE.alpha(0.0) }, ..p }));
+            all
+        };
+        let (now, from) = (plates(long, knob), plates(0.0, rect(line.x, line.y, line.h, line.h)));
+        self.grow(key, Self::room_of(line, THIN), now, from, None);
+        self.out.glides.last_mut().unwrap().goes_along = true;
+    }
+    /// A thin line with a knob, among rows of text.
+    pub fn slider(&mut self, r: Rect, value: f32, label: &str, slide: Slide) -> &mut Spot {
         let v = value.clamp(0.0, 1.0);
-        let q = r.h / 2.0;
-        self.plate(r, q, self.c.track);
-        let fill = rect(r.x, r.y, (r.h + (r.w - r.h) * v).max(r.h), r.h);
-        self.p.fill(fill, q, self.c.accent);
-        if let Some(gl) = glyph {
-            self.p.icon(gl, rect(r.x, r.y, r.h, r.h), (r.h * 0.44).min(17.0), self.c.on_accent);
-        }
-        let s = self.spot(r, label, q, Act::Slide(slide));
+        let held = self.holds(&slide);
+        self.line(label, r.center(r.w, 6.0), v, KNOB, held);
+        let s = self.spot(r, label, r.h / 2.0, Act::Slide(slide));
         s.role = Role::Slider;
         s.glow = None;
         s.value = v;
         s
     }
     pub fn segments(&mut self, r: Rect, items: &[(String, bool, Act)]) {
-        self.plate(r, 12.0, self.c.well);
+        self.flat(r, r.h / 2.0, self.c.well);
         let (back, ink) = if self.c.edge.is_some() { (self.c.accent, self.c.on_accent) } else { (self.c.raised, self.c.text) };
         // Equal parts, unless one of the texts needs more. Then the others give of what they have to spare.
         let mut left = r.inset(3.0, 3.0);
@@ -446,30 +711,44 @@ impl<'a, 'p> Ui<'a, 'p> {
         let even = (left.w - 3.0 * (n - 1.0)) / n;
         let spare = even - need.iter().sum::<f32>() / n;
         let fair = spare < 0.0 || need.iter().all(|w| *w <= even);
+        let (mut plates, mut names) = (vec![], vec![]);
         for ((label, on, act), need) in items.iter().zip(need) {
             let cell = left.cut_left(if fair { even } else { need + spare });
             left.cut_left(3.0);
             if *on {
-                self.p.fill(cell, 9.5, back);
+                plates.push(Plate { r: cell, radius: cell.h / 2.0, color: back, rim: if self.c.edge.is_some() { back } else { glint(&self.c) } });
             }
-            self.center(label, cell.inset(4.0, 0.0), 12.5, if *on { 600 } else { 400 }, if *on { ink } else { self.c.dim });
-            let s = self.spot(cell, label, 9.5, act.clone());
+            names.push((label.clone(), cell.inset(4.0, 0.0), Self::style(12.5, if *on { 600 } else { 400 }, if *on { ink } else { self.c.dim }, Align::Center)));
+            let s = self.spot(cell, label, cell.h / 2.0, act.clone());
             s.role = Role::Radio(*on);
         }
+        // How many there are of something may be part of a name.
+        let key: String = items.iter().flat_map(|i| i.0.chars()).filter(|c| c.is_alphabetic()).collect();
+        self.glide(&key, r, plates, move |p| names.iter().for_each(|(name, r, style)| p.text(name, *r, *style)));
+    }
+    /// How large the sign in front of the text is at most, and its room.
+    pub const FIELD_SIGN: f32 = 17.0;
+    pub fn field_sign(r: Rect) -> Rect {
+        rect(r.x + 14.0, r.cy() - 9.0, 18.0, 18.0)
     }
     pub fn field(&mut self, r: Rect, f: Field, placeholder: &str, glyph: Option<char>, size: f32) {
         let on = self.st.field == Some(f);
-        let q = (r.h / 2.0).min(14.0);
-        self.plate(r, q, if on { self.c.raised } else { self.c.well });
+        let q = r.h / 2.0;
+        self.flat(r, q, if on { self.c.track } else { self.c.well });
         if on && self.c.edge.is_some() {
             self.chosen(r, q, 0.0);
         }
         let mut a = r.inset(14.0, 0.0);
         if let Some(gl) = glyph {
-            self.p.icon(gl, a.cut_left(18.0), 15.0, self.c.dim);
+            // As large as the text next to it.
+            a.cut_left(18.0);
+            let at = Self::field_sign(r);
+            if !self.has_risen(&IconRef::Glyph(gl), at) {
+                self.p.icon(gl, at, (size + 1.0).min(Self::FIELD_SIGN), self.c.dim);
+            }
             a.cut_left(8.0);
         }
-        let s = self.spot(r, placeholder, 14.0, Act::Field(f));
+        let s = self.spot(r, placeholder, q, Act::Field(f));
         s.role = Role::Field;
         s.glow = None;
         // A plus adds what was typed, like Enter. An input method has to finish its word first.
@@ -526,16 +805,27 @@ impl<'a, 'p> Ui<'a, 'p> {
             self.out.caret = Some(rect(a.x + caret - shift, a.cy() - size * 0.7, 1.6, size * 1.4));
         }
     }
+    /// The picture of the place that was declared last comes up from there when it is pointed at.
+    pub fn rises(&mut self, r: Rect, i: IconRef) {
+        if let Some(s) = self.out.spots.last_mut() {
+            s.icon = Some((r, i));
+        }
+    }
+    pub fn has_risen(&self, i: &IconRef, r: Rect) -> bool {
+        let at = if self.p.mirrored() { r.mirror(self.p.size.0) } else { r };
+        self.risen.iter().any(|(was, icon)| *was == at && icon == i)
+    }
     /// Draw an app or file picture, or its first letter until it arrives.
     pub fn picture(&self, i: &IconRef, r: Rect) {
         // Out of sight there is no need to load anything either.
-        if !self.p.sees(r) {
+        if !self.p.sees(r) || self.has_risen(i, r) {
             return;
         }
         let (k, b) = match i {
             IconRef::Glyph(gl) => return self.p.icon(*gl, r, r.h * 0.56, self.c.text),
             IconRef::App(k) => (k, self.st.app_icon(k)),
             IconRef::File(k) => (k, self.st.icon(k)),
+            IconRef::Folder(id) => return crate::views::start::folder_picture(self, *id, r),
         };
         match b {
             Some(b) => self.p.image_fit(&b, r, 1.0),
@@ -572,26 +862,47 @@ impl<'a, 'p> Ui<'a, 'p> {
         }
     }
     pub fn empty(&self, r: Rect, glyph: char, title: &str, sub: &str) {
-        let a = r.center(r.w - 40.0, 78.0);
-        self.p.icon(glyph, rect(a.x, a.y, a.w, 26.0), 22.0, self.c.faint);
-        self.center(title, rect(a.x, a.y + 32.0, a.w, 20.0), 13.0, 600, self.c.dim);
-        self.center(sub, rect(a.x, a.y + 52.0, a.w, 18.0), 12.0, 400, self.c.faint);
+        let a = r.center(r.w - 40.0, 92.0);
+        self.p.icon(glyph, rect(a.x, a.y, a.w, 34.0), 32.0, self.c.faint);
+        self.center(title, rect(a.x, a.y + 44.0, a.w, 22.0), 14.5, 600, self.c.text);
+        self.center(sub, rect(a.x, a.y + 68.0, a.w, 18.0), 12.5, 400, self.c.dim);
+    }
+    /// A sign on a small coloured tile, as the icon of a part of the settings.
+    pub fn badge(&self, glyph: char, r: Rect, col: Color) {
+        if self.c.edge.is_some() {
+            return self.p.icon(glyph, r, r.h * 0.68, self.c.text);
+        }
+        self.p.fill_gradient(r, r.h * 0.29, &[(0.0, col.mix(Color::WHITE, 0.16)), (1.0, col)], false);
+        self.p.icon(glyph, r, r.h * 0.58, Color::WHITE);
     }
 }
 
 /// In a contrast theme the outline shows the shape, and the fill is the background text is meant for.
-fn plate(p: &Painter, c: &Palette, r: Rect, radius: f32, col: Color) {
-    match c.edge {
-        Some(e) => {
-            p.fill(r, radius, c.solid);
-            p.stroke(r, radius, 1.0, e);
-        }
-        None => p.fill(r, radius, col),
+fn flat(p: &Painter, c: &Palette, r: Rect, radius: f32, col: Color) {
+    p.fill(r, radius, if c.edge.is_some() { c.solid } else { col });
+    if let Some(e) = c.edge {
+        p.stroke(r, radius, 1.0, e);
     }
+}
+fn plate(p: &Painter, c: &Palette, r: Rect, radius: f32, col: Color) {
+    if c.edge.is_some() {
+        return flat(p, c, r, radius, col);
+    }
+    let lift = col.mix(Color::WHITE, if c.dark { 0.06 } else { 0.22 }).alpha((col.a * 1.18).min(1.0));
+    p.fill_gradient(r, radius, &[(0.0, lift), (1.0, col)], false);
+    p.rim(r, radius, glint(c));
+}
+/// Without light on its edge, and round at its ends.
+pub fn bare(r: Rect, color: Color) -> Plate {
+    Plate { r, radius: r.h / 2.0, color, rim: color.alpha(0.0) }
+}
+/// The light on the edge of what lies on the glass and is made of it too.
+fn glint(c: &Palette) -> Color {
+    Color::WHITE.alpha(if c.dark { 0.14 } else { 0.55 })
 }
 
 pub fn letter(p: &Painter, c: &Palette, name: &str, r: Rect) {
-    plate(p, c, r, r.h * 0.26, c.track);
+    flat(p, c, r, r.h * 0.26, c.track);
     let l: String = name.chars().next().unwrap_or('?').to_uppercase().collect();
     p.text(&l, r, Ui::style(r.h * 0.5, 600, c.dim, Align::Center));
 }
@@ -721,6 +1032,27 @@ pub mod tests {
         assert_eq!(places(&st), (0.0, 200.0, 50.0));
         st.rtl = true;
         assert_eq!(places(&st), (250.0, 0.0, 100.0), "a song still begins on the left of its place");
+    }
+    #[test]
+    fn a_picture_that_has_risen_is_left_out_where_it_was() {
+        let easel = Easel::new();
+        let mut st = state();
+        let (at, icon) = (rect(12.0, 6.0, 28.0, 28.0), IconRef::App("a".into()));
+        for rtl in [false, true] {
+            st.rtl = rtl;
+            let out = easel.draw(&st, screen(1080.0), (300.0, 40.0), |ui| {
+                ui.spot(rect(0.0, 0.0, 100.0, 40.0), "a", 8.0, Act::Focus);
+                ui.rises(at, icon.clone());
+            });
+            let risen = out.spots[0].icon.clone().unwrap();
+            assert_eq!(risen.0.x, if rtl { 260.0 } else { 12.0 }, "where it is seen");
+            easel.draw(&st, screen(1080.0), (300.0, 40.0), |ui| {
+                assert!(!ui.has_risen(&icon, at));
+                ui.risen = vec![risen];
+                assert!(ui.has_risen(&icon, at));
+                assert!(!ui.has_risen(&IconRef::App("b".into()), at), "another one has come to its place");
+            });
+        }
     }
     #[test]
     fn the_caret_goes_the_way_the_text_is_read() {

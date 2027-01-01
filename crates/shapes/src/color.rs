@@ -62,6 +62,11 @@ impl Color {
         let m = l - c / 2.0;
         Color { r: r + m, g: g + m, b: b + m, a: 1.0 }
     }
+    /// From the other side of the colour wheel. That of a grey is dark where the grey is light.
+    pub fn opposite(self) -> Color {
+        let (h, s, l) = self.hsl();
+        Color::from_hsl(h + 180.0, s, if s < 0.1 { 1.0 - l } else { l })
+    }
     pub fn hex(self) -> String {
         let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         format!("#{:02x}{:02x}{:02x}", q(self.r), q(self.g), q(self.b))
@@ -110,6 +115,22 @@ pub fn accent(rgba: &[u8]) -> Option<Color> {
     }
     let c = Color { r: sum[i].0 / w[i], g: sum[i].1 / w[i], b: sum[i].2 / w[i], a: 1.0 };
     Some(vivid(c))
+}
+
+/// The colour of the light a picture gives off around a point of it. `at` and `reach` are parts of its width and height, `bgra` are its
+/// pixels.
+pub fn ambient(bgra: &[u8], (w, h): (u32, u32), at: (f32, f32), reach: (f32, f32)) -> Option<Color> {
+    let span = |at: f32, reach: f32, n: u32| {
+        let (at, end) = (at.clamp(0.0, 1.0), |v: f32| (v.clamp(0.0, 1.0) * n as f32) as usize);
+        end(at - reach)..end(at + reach)
+    };
+    let (across, pixels) = (span(at.0, reach.0, w), bgra.as_chunks::<4>().0);
+    let near: Vec<u8> = span(at.1, reach.1, h).filter_map(|y| pixels.get(y * w as usize..)?.get(across.clone())).flatten().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+    if near.is_empty() {
+        return None;
+    }
+    // Without any colour it is a light grey, as grey light would only look like dirt.
+    Some(accent(&near).unwrap_or(rgb(0xd8d8dc)))
 }
 
 /// Same hue, in the range where it works as an accent on dark and light glass.
@@ -180,8 +201,8 @@ impl Palette {
             Self {
                 dark,
                 text: rgb(0xf6f6f8),
-                dim: Color::WHITE.alpha(0.66),
-                faint: Color::WHITE.alpha(0.48),
+                dim: Color::WHITE.alpha(0.70),
+                faint: Color::WHITE.alpha(0.55),
                 card: Color::WHITE.alpha(0.065),
                 track: Color::WHITE.alpha(0.12),
                 well: Color::WHITE.alpha(0.065),
@@ -267,6 +288,22 @@ mod tests {
             assert_eq!((rgb(c).css_rgb().as_str(), rgb(c).css_hsl().as_str()), (in_rgb, in_hsl));
         }
     }
+    /// The glass itself is never brighter, or in the light theme darker, than this (`liquid.hlsl`).
+    #[test]
+    fn words_can_be_read_on_every_plate() {
+        for (dark, glass) in [(true, 0.33), (false, 0.70)] {
+            let p = Palette::new(dark, rgb(0x2f7cf6), 0.62);
+            let glass = Color { r: glass, g: glass, b: glass, a: 1.0 };
+            let on = |fill: Color, back: Color| back.mix(fill.alpha(1.0), fill.a);
+            for (plate, words, least) in
+                [(p.card, p.text, 4.5), (p.raised, p.text, 4.5), (p.track, p.text, 4.5), (p.raised, p.dim, 3.0), (p.track, p.dim, 3.0), (p.card, p.faint, 3.0), (p.well, p.faint, 3.0)]
+            {
+                let back = on(plate, glass);
+                let ratio = on(words, back).contrast(back);
+                assert!(ratio >= least, "{ratio:.2} instead of {least}, dark: {dark}, {plate:?}");
+            }
+        }
+    }
     #[test]
     fn hsl_round_trip() {
         for c in [0x336699, 0xffcc00, 0x10ff80, 0x7f7f7f, 0xd76689] {
@@ -281,6 +318,20 @@ mod tests {
         assert!(c.hsl().1 < 0.1, "grey stays grey");
         assert!(readable(Color::BLACK).contrast(rgb(0x131318)) >= 5.0);
         assert_eq!(readable(Color::WHITE), Color::WHITE);
+    }
+    #[test]
+    fn the_light_at_the_edge_is_that_of_the_place() {
+        // Red on the left, blue on the right, and grey above both.
+        let line = |a: u32, b: u32| [a, b].iter().flat_map(|c| [*c as u8, (c >> 8) as u8, (c >> 16) as u8, 255].repeat(50)).collect::<Vec<u8>>();
+        let bgra = [line(0x808080, 0x808080).repeat(30), line(0xb03030, 0x3040b0).repeat(30)].concat();
+        let at = |x, y| ambient(&bgra, (100, 60), (x, y), (0.1, 0.2)).unwrap();
+        let hue = |c: Color| c.hsl().0;
+        assert!(!(20.0..340.0).contains(&hue(at(0.0, 1.0))) && (210.0..250.0).contains(&hue(at(1.0, 1.0))));
+        assert!((170.0..200.0).contains(&hue(at(0.0, 1.0).opposite())), "the other side of the wheel");
+        let grey = at(0.5, 0.0);
+        assert!(grey.hsl().1 < 0.1 && grey.opposite().luminance() < 0.1 && grey.luminance() > 0.5);
+        // Off the picture there is still its rim, and in none there is nothing.
+        assert_eq!((at(-3.0, 9.0), ambient(&[], (0, 0), (0.5, 0.5), (0.1, 0.1))), (at(0.0, 1.0), None));
     }
     #[test]
     fn accent_follows_the_image() {

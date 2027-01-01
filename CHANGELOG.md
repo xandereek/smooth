@@ -3,6 +3,96 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.8.3
+
+### New
+
+- **Songs slide**: skip a song and the next cover, title and artist push the old ones aside, to the left for the next one and to the right for the one before, in the pill and in the player. The cover sinks back while the music is paused and springs up when it goes on, and the play and pause signs turn into each other.
+- **A new player**: one piece of glass with large keys, how far the song is and how loud the player is. It says where the music comes from, also which website if a window of the browser shows it.
+- **Volume beside the music keys**, and the keys can stay there all the time.
+- **Right-click an island** to change what matters most about it, right there: where the music keys are, seconds on the clock, the size of a meter, and more. You can also hide it there.
+- **What you point at in Start is a plate of glass**, lit from the pointer, and its icon comes up to meet it.
+- **Pull tray icons onto the bar** out of the panel behind the arrow, put them in any order there, and pull them off again. The panel now opens beside the bar.
+- **The preview of a music app shows the song**: its window, the album cover on its own colours, or both. Cover, title and keys move as in the player.
+- Choose how the screen edge lights up when you call the bar: in your accent colour, a colour from the wallpaper or its opposite, brighter, darker, a colour of your own, or not at all.
+- **Minimised windows fly to their icon** even when the bar is hidden. The bar comes out for a moment to receive them, and the icon gives way as they arrive. You can change this under Apps and windows.
+- **Desktop icons make room** for the bar at every edge, and go back to their places when it is gone. Under Settings → Bar the islands can do that instead, or nobody.
+- **Notifications show in a free gap of the bar**, and so do login codes, screenshots and downloads. The pill keeps your music or greeting, and nothing moves. Prefer the pill or a corner? Choose under Settings → Notifications, or right-click a notification.
+- The volume, the brightness, the keyboard language and Caps Lock show above the bottom centre of the screen, also over full-screen video. You can put them back into the pill, or where your notifications are.
+- **Win+Tab** lifts all windows off the desktop and spreads them out over it: each flies from its place, your wallpaper goes on behind frosted glass, your desktops are along the top, and the bar stays. Choose one and all fly back. Settings → Shortcuts gives the key back to Windows.
+- **Pull an island wider**: take the music or a meter by its left or right edge. The music gets as wide as you pull it, a meter goes from the number to compact to full.
+- Settings for how often Liquid Glass is drawn at most, normally and while saving power, and whether it stays while saving power.
+
+### Better
+
+- Notifications no longer show twice: the banner of Windows stays away while Smooth has notifications in the pill, also with mods that restyle it. Calls, alarms and reminders keep theirs. You can switch that off under Settings → Notifications.
+- Music keys in the pill no longer hide the song: title and artist stay, and the pill opens a little to make room. Choose whether the keys are beside the pill, in it or off, and whether they are always there.
+- The light under the pointer glides from key to key instead of jumping to the whole pill in between, and the gaps between keys belong to the nearest one.
+- Alt+Tab appears about three times as fast.
+- Alt+Tab without gaps: every window has a card of its own shape, and its picture fills it. So do the previews over the bar.
+- Start comes out of the middle of the bar, wherever the pill is.
+- A panel that closes takes what is in it along into its island, instead of leaving empty glass for a moment.
+- Settings are clearer: the clock and the pill have pages of their own, options that belong to another one stand right below it, and a right click on an island leads to its page.
+- **Liquid Glass follows every movement** at the full rate of your screen, without a limit unless you set one, and rests when nothing changes: at rest it takes next to no processor time. What is behind the glass stays where it is while a panel opens, bounces or slides.
+- The bar is visible in every screen share and recording, also with live glass, on versions of Windows 11 that can leave windows out of one picture. On others the glass is made from the wallpaper.
+- The bar comes out from the edge with its glass at once, and shows through it what is on the screen now, not what was there before.
+- Start and all other panels set out at full speed and slow down on their way, so they are open in about half the time.
+- Start always opens in the middle, also when its button is clicked.
+- Start comes out of the apps on the bar as a drop of glass, and they stay to be seen. Who wants the bar itself to become Start can have that, under Settings → Start and search.
+- Everything that shows a value grows up to it when its panel opens: graphs, rings, bars and sliders.
+- Each graphics card has a card of its own that says whether it is in use, idle or off, and programs of Windows have names.
+- Selecting icons on the desktop pulls a sheet of grey glass over them instead of the blue rectangle. For the one of Windows: Settings → Appearance → More.
+- Skipping a song: the arrows move on by one, and the cover, the title and the width of the player go along.
+- Quick settings are new: a few pieces of glass on one grid, with the song that plays, large sliders and round buttons.
+- The brightness glides to where you put it on any monitor.
+- Another theme fades in, glass and text together.
+- The Home panel is made of the same pieces of glass as Quick settings, and opens with your notifications. What it opens with is up to you.
+- Alt+Tab: a covered window comes out from under the others and goes over them, like a card. It takes a quarter of a second, the keyboard goes to the window at once, and it goes faster for whoever presses again before that.
+- Pull the song sideways to skip it. The keys in the music pill stay where they are from song to song.
+- The colour picker follows the pointer at the full rate of the screen.
+- The knob of a slider becomes a drop of clear glass while you hold it.
+- A notification that shows on several screens moves on all of them when you swipe it.
+- The song in the pill turns into the player: its cover, title, keys and lines travel to their new places, and back.
+- A song and a notification stay with two fingers on the touchpad all the way, as on a Mac. They leave or come back once the fingers are lifted, and a flick is enough.
+- The volume beside the keys of Spotify is the one inside Spotify: both sliders move together, and the volume Windows has for the app stays at 100 %.
+- Network, volume, battery, date and clock are equally high and on one line, with a battery of our own.
+- The song in Quick settings opens into a page of its own right there.
+- What is pulled the wrong way gives less and less, like a rubber band.
+- Pull a song aside and the next one comes along beside it, with its cover, title and artist, and the one before from the other side. The next one is known with Spotify.
+- Win+Tab opens on every screen at once, each with its own windows, and a window can be dragged from one to the other.
+- The message for volume and brightness is as slim as the bar, and can be clicked, dragged and turned by the wheel.
+- The previews over the bar are one piece. A player shows cover, title and keys below its window.
+- On several screens: extend the bar, repeat it, or arrange one for each, and choose for each when it hides. A screen is known again at another socket.
+- Smooth starts with Windows right after signing in, and not a minute later.
+- Win+Tab: a field to search in, the bar as frosted as the sheet behind, and nothing flickers when it goes.
+- Search puts whole words first: "g hub" finds Logitech G HUB before GitHub.
+- Switching to another desktop no longer shows the brightness. The name of the desktop shows in the same slim message as the volume.
+- A screenshot is no longer announced twice, by Smooth and by the Snipping Tool.
+- What is chosen in search, in the clipboard list and in Alt+Tab has a soft plate instead of a coloured outline, and small grey text is easier to read.
+- Shadows are wide and faint instead of a dark outline, and menus and panels are evenly frosted up to their edge.
+- The light at the edge of the glass is soft, as on a Mac: in the colour of the glass, on two opposite corners. The edge draws out what is behind it like a lens.
+- The pages of the settings have coloured icons, and search and the clipboard no longer end in a row of keys.
+- Quick settings have round keys, settings are grouped on shared cards, and everything is rounded around the same point.
+- Switches, sliders, buttons and tiles have the shapes of the glass they lie on, and large panels blur what is behind them more, so text is easier to read.
+- Text stays readable on any glass, over white windows as over black ones, in the dark and in the light theme.
+- One wallpaper across several screens shows its right part through the glass of each.
+- Notifications can be taken with the mouse, a finger or two fingers and swiped away. The whole notification follows your hand and flies on when you let go, and nothing else on the bar moves meanwhile. It stays for as long as you hold it or point at it.
+- Drag a notification to a corner of the screen and they show there from now on. Drag it back onto the pill and they show in the pill again.
+- Notification cards slide in from the side of the screen, and in the list the others move up when one is gone.
+- The settings show a picture of the bar that changes with what you choose. What few people need is behind "More" on each page, and the search still finds it. "About" is now a part of General.
+- Scrolling in Start, Settings and every other list is evenly smooth at the full refresh rate of the screen. Quick turns of the wheel flow into each other instead of jolting, and a touchpad fills all the frames of a fast screen.
+- Settings no longer jump when an option brings more rows with it or takes them away: the row you clicked stays where it is and the others slide.
+- Choices, switches and sliders glide to their new place, the chosen day moves through the calendar, and the light under the pointer goes from one app of Start to the next.
+- Tiles, check marks and numbers change softly instead of at once.
+- Panels that become higher or lower take what is in them along.
+- Sliders stay right under the pointer while you drag them.
+- The previews of windows come in together with their panel, without a wait.
+- Glass that opens into a panel is frosted from the first picture on.
+- The signs for play, pause and skip are larger and rounder, everywhere.
+- Panels are painted much faster, so clicks show sooner.
+- Copied pictures are wiped from the disk even if another program still has one of them open, and right after Smooth crashes or is ended in Task Manager.
+- What a program marks as not to be sent to other devices is no longer kept in the clipboard list. Damaged pictures from other programs are left out.
+
 ## 0.8.2
 
 ### New

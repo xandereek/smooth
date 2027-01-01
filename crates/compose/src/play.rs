@@ -1,6 +1,6 @@
 //! What makes the bar feel alive: coming out from under the pointer, icons that give way and hop,
 //! light spreading from a click. All of it runs in the compositor. Sizes are physical pixels.
-use crate::glass::{fade, fade_late, go, go_at, scale, single, span, ui_color, Glass};
+use crate::glass::{fade, fade_late, go, go_at, put, scale, single, span, ui_color, Glass, Way};
 use crate::{Bitmap, Gfx, Painter};
 use smooth_motion::Spring;
 use smooth_shapes::color::Color;
@@ -24,8 +24,11 @@ pub struct Away {
 /// happens inside, so neither has to know about the other.
 pub struct Carrier {
     pub visual: ContainerVisual,
+    way: Rc<Way>,
     /// From when on nothing of it can be seen.
     gone: Cell<Option<Instant>>,
+    /// When it has arrived.
+    comes: Cell<Option<Instant>>,
 }
 
 impl Carrier {
@@ -33,7 +36,9 @@ impl Carrier {
         let visual = gfx.compositor.CreateContainerVisual()?;
         visual.Children()?.InsertAtTop(&glass.root)?;
         glass.rest(&visual.cast()?)?;
-        Ok(Carrier { visual, gone: Cell::new(None) })
+        let way = Rc::new(Way::new(visual.cast()?));
+        glass.carry(&way)?;
+        Ok(Carrier { visual, way, gone: Cell::new(None), comes: Cell::new(None) })
     }
     /// Out of sight, at once.
     pub fn stow(&self) -> Result<()> {
@@ -45,15 +50,34 @@ impl Carrier {
         let hidden = self.gone.take().is_some_and(|t| Instant::now() >= t);
         let start = |v| hidden.then_some(v);
         let after = if hidden { after } else { Duration::ZERO };
+        for (i, from, to) in [(0, from.x, 0.0), (1, from.y, 0.0), (2, from.scale, 1.0)] {
+            self.way.go(i, start(from), to, on, after, None);
+        }
         go(&self.visual, h!("Offset.X"), start(from.x), 0.0, on, after)?;
         go(&self.visual, h!("Offset.Y"), start(from.y), 0.0, on, after)?;
         scale(&self.visual, start(from.scale), 1.0, on, after)?;
+        self.comes.set(Some(Instant::now() + after + on.map_or(Duration::ZERO, |s| Duration::from_secs_f32(s.settle(0.0005)))));
         fade(&self.visual, start(0.0), 1.0, time, after)
+    }
+    /// Once it should have come to rest it is put there. A spring of the compositor can get stuck on its way while the computer is
+    /// busy, and each side has one of its own: then an island stayed narrow for good. Returns when to call again.
+    pub fn tick(&self, now: Instant) -> Option<Instant> {
+        if self.comes.get().is_some_and(|t| now >= t) {
+            self.comes.set(None);
+            for (name, v) in [(h!("Offset.X"), 0.0), (h!("Offset.Y"), 0.0), (h!("Scale.X"), 1.0), (h!("Scale.Y"), 1.0)] {
+                let _ = put(&self.visual, name, v);
+            }
+        }
+        self.comes.get()
     }
     /// Go there and disappear. `run_up`: see `Motion`.
     pub fn leave(&self, to: Away, on: Option<Spring>, after: Duration, time: Duration, run_up: Option<f32>) -> Result<()> {
         self.gone.set(Some(Instant::now() + after + time));
+        self.comes.set(None);
         let back = |way: f32| run_up.map(|r| -way * r);
+        self.way.go(0, None, to.x, on, after, back(to.x));
+        self.way.go(1, None, to.y, on, after, back(to.y));
+        self.way.go(2, None, to.scale, on, after, None);
         go_at(&self.visual, h!("Offset.X"), None, to.x, on, after, back(to.x))?;
         go_at(&self.visual, h!("Offset.Y"), None, to.y, on, after, back(to.y))?;
         scale(&self.visual, None, to.scale, on, after)?;
@@ -100,10 +124,11 @@ pub fn dip(v: &Visual, to: (f32, f32), on: Option<Spring>) -> Result<()> {
     scale(v, None, 1.0, on, Duration::ZERO)
 }
 
-/// Round light, fading towards its rim.
+/// Round light, fading towards its rim. In so many steps that no ring shows where one slope meets the next.
 fn light(c: &Compositor, col: Color) -> Result<CompositionRadialGradientBrush> {
     let b = c.CreateRadialGradientBrush()?;
-    for (at, k) in [(0.0, 1.0), (0.35, 0.62), (0.7, 0.18), (1.0, 0.0)] {
+    for at in (0..=10).map(|n| n as f32 / 10.0) {
+        let k = ((1.0 - at) * (1.0 - at) * (1.0 + 2.0 * at)).powf(1.2);
         b.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(col.alpha(col.a * k)))?)?;
     }
     Ok(b)
@@ -239,25 +264,29 @@ pub struct Touch {
     size: (f32, f32),
 }
 impl Touch {
-    pub fn new(gfx: &Gfx, size: (f32, f32), col: Color) -> Result<Touch> {
+    pub fn new(gfx: &Gfx, size: (f32, f32)) -> Result<Touch> {
         let c = &gfx.compositor;
         let visual = c.CreateSpriteVisual()?;
         visual.SetSize(Vector2 { X: size.0, Y: size.1 })?;
         visual.SetCenterPoint(Vector3 { X: size.0 / 2.0, Y: size.1 / 2.0, Z: 0.0 })?;
-        visual.SetBrush(&light(c, col)?)?;
         visual.SetOpacity(0.0)?;
         Ok(Touch { visual, size })
     }
-    pub fn tint(&self, col: Color) -> Result<()> {
-        self.visual.SetBrush(&light(&self.visual.Compositor()?, col)?)
-    }
     /// Light up around a point and go out again.
-    pub fn at(&self, x: f32, y: f32, time: Duration) -> Result<()> {
+    pub fn at(&self, x: f32, y: f32, col: Color, time: Duration) -> Result<()> {
         if time.is_zero() {
             return Ok(());
         }
+        self.visual.SetBrush(&light(&self.visual.Compositor()?, col)?)?;
         self.visual.SetOffset(Vector3 { X: x - self.size.0 / 2.0, Y: y - self.size.1 / 2.0, Z: 0.0 })?;
-        shine(&self.visual, &[(0.0, 0.0), (0.16, 1.0), (1.0, 0.0)], time)?;
+        let c = self.visual.Compositor()?;
+        let a = c.CreateScalarKeyFrameAnimation()?;
+        a.InsertKeyFrame(0.0, 0.0)?;
+        for (t, k, from, to) in [(0.22, 1.0, (0.2, 0.0), (0.3, 1.0)), (1.0, 0.0, (0.45, 0.0), (0.4, 1.0))] {
+            a.InsertKeyFrameWithEasingFunction(t, k, &c.CreateCubicBezierEasingFunction(Vector2 { X: from.0, Y: from.1 }, Vector2 { X: to.0, Y: to.1 })?)?;
+        }
+        a.SetDuration(span(time))?;
+        self.visual.StartAnimation(h!("Opacity"), &a)?;
         crate::glass::zoom(&self.visual, Some(0.35), 1.0, time)
     }
 }

@@ -1,17 +1,21 @@
 //! Volume, outputs, per-app volume, and the live levels behind the music animation.
 #![allow(non_snake_case)] // for `IPolicyConfig`, whose names are not ours
+use crate::player::{self, Ask};
 use crate::util::{process_path, take};
 use crate::Post;
 use smooth_core::hush::{out, Hush};
+use smooth_core::loudness::{Do, Own, Then, Turn};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Device {
@@ -54,6 +58,8 @@ pub enum Cmd {
     /// Change the volume of one app by hundredths.
     SessionStep(String, i32),
     SessionMute(String, bool),
+    /// A player says how loud it is by itself, and what it had been told before.
+    Player(String, Option<f32>, Option<f32>),
     /// Keep the per-app list fresh; only while someone is looking at it.
     Watch(bool),
     /// The same for the microphones.
@@ -278,6 +284,29 @@ pub fn ring(on: bool) {
     };
 }
 
+/// The program whose window is in front.
+fn program_in_front() -> Option<String> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    crate::util::process_path(pid)
+}
+/// The player that changes its volume by itself, as far as we know about it.
+struct Player {
+    exe: String,
+    own: Own,
+    ask: Sender<Ask>,
+}
+/// The one with this path, asked for the first time if need be. `None` for every other program.
+fn player<'a>(known: &'a mut Option<Player>, exe: &str, tell: &Sender<Cmd>) -> Option<&'a mut Player> {
+    if known.as_ref().is_none_or(|p| p.exe != exe) {
+        let helper = player::helper(exe)?;
+        let (tell, name) = (tell.clone(), exe.to_string());
+        let ask = player::start(helper, move |volume, asked| drop(tell.send(Cmd::Player(name.clone(), volume, asked))));
+        *known = Some(Player { exe: exe.into(), own: Own::default(), ask });
+    }
+    known.as_mut()
+}
+
 /// Runs until the sender is dropped.
 pub fn start(post: Post<Sound>) -> Sender<Cmd> {
     let (tx, rx) = channel();
@@ -298,8 +327,11 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
         let mut inputs: Vec<(String, IAudioEndpointVolume)> = vec![];
         let mut hush = Hush::default();
         let mut next = Cmd::Refresh;
+        // A player with a volume of its own is in front, where somebody may turn it.
+        let mut soon = false;
         // Taken from the queue, but not yet its turn.
         let mut kept = None;
+        let mut its = None;
         loop {
             let current = e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok();
             let id = current.as_ref().and_then(|d| d.GetId().ok()).map(take).unwrap_or_default();
@@ -315,6 +347,43 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 }
             }
             let mut stepped = None;
+            if let Cmd::Player(exe, volume, asked) = &next {
+                let then = its.as_mut().filter(|p: &&mut Player| p.exe == *exe).map(|p| p.own.answer(*volume, *asked, Instant::now()));
+                next = match then {
+                    Some(Then::Again(Turn::To(x))) => Cmd::Session(exe.clone(), x),
+                    Some(Then::Again(Turn::By(n))) => Cmd::SessionStep(exe.clone(), n),
+                    // Two volumes would make it quieter than either says.
+                    Some(Then::Full) => {
+                        for (_, s, _) in open.iter().flat_map(|o| controls(&o.0).unwrap_or_default()).filter(|c| c.2 == *exe) {
+                            let _ = s.SetMasterVolume(1.0, std::ptr::null());
+                            let _ = s.SetMute(false, std::ptr::null());
+                        }
+                        Cmd::Refresh
+                    }
+                    _ => Cmd::Refresh,
+                };
+            }
+            let turn = match &next {
+                Cmd::Session(exe, x) => Some((exe.clone(), Turn::To(*x))),
+                Cmd::SessionStep(exe, n) => Some((exe.clone(), Turn::By(*n))),
+                _ => None,
+            };
+            if let Some((exe, turn)) = turn {
+                if let Some(p) = player(&mut its, &exe, &own) {
+                    let ask = match p.own.turn(turn, Instant::now()) {
+                        Do::Nothing => None,
+                        Do::Ask => Some(Ask::Volume),
+                        Do::Set(x) => {
+                            stepped = matches!(turn, Turn::By(_)).then_some((exe, x));
+                            Some(Ask::Set(x))
+                        }
+                    };
+                    if let Some(a) = ask {
+                        let _ = p.ask.send(a);
+                    }
+                    next = Cmd::Refresh;
+                }
+            }
             if let Some((d, v, _)) = &open {
                 match &next {
                     Cmd::Volume(x) => {
@@ -368,7 +437,10 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                         }
                     }
                 }
-                Cmd::Watch(w) => watch = *w,
+                Cmd::Watch(w) => {
+                    watch = *w;
+                    its.iter_mut().for_each(|p| p.own.look(Instant::now()));
+                }
                 Cmd::WatchMicrophones(w) => listen = *w,
                 _ => {}
             }
@@ -398,6 +470,18 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 now.muted = v.GetMute().is_ok_and(|m| m.as_bool());
                 if watch {
                     now.sessions = sessions(d);
+                    let front = program_in_front();
+                    soon = false;
+                    for s in &mut now.sessions {
+                        let Some(p) = player(&mut its, &s.exe, &own) else { continue };
+                        let its_turn = front.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(&s.exe));
+                        let held = its_turn && GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0;
+                        soon |= its_turn;
+                        if p.own.seen(s.playing, its_turn, held, Instant::now()) {
+                            let _ = p.ask.send(Ask::Volume);
+                        }
+                        s.volume = p.own.volume().unwrap_or(s.volume);
+                    }
                 }
             }
             if now != last {
@@ -406,7 +490,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             }
             next = match kept.take() {
                 Some(c) => c,
-                None => match if watch { rx.recv_timeout(Duration::from_millis(900)) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
+                None => match if watch { rx.recv_timeout(Duration::from_millis(if soon { 150 } else { 900 })) } else { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } {
                     Ok(c) => c,
                     Err(RecvTimeoutError::Timeout) => Cmd::Refresh,
                     Err(_) => break,

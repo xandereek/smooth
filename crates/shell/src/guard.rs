@@ -1,5 +1,5 @@
 //! A second, tiny process that waits for the first one to end. However that happens, the
-//! Windows taskbar comes back.
+//! Windows taskbar comes back, and no copied picture stays on the disk.
 use smooth_platform::{taskbar, util};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -26,8 +26,10 @@ fn crashes() -> u32 {
     std::env::remove_var(CRASHES);
     n
 }
+/// On a thread, as the first picture of the bar would have to wait for it.
 pub fn start() {
-    spawn("--guard", std::process::id(), crashes());
+    let n = crashes();
+    util::thread("guard", move || spawn("--guard", std::process::id(), n));
 }
 /// The guard is started by a process that ends at once. That way it belongs to nobody, and
 /// "End process tree" in Task Manager does not reach it.
@@ -46,11 +48,14 @@ fn again(code: u32, lived: Duration, before: u32) -> Option<u32> {
 /// Everything we have changed about Explorer.
 pub fn give_back() {
     smooth_platform::indicator::restore();
+    smooth_platform::lasso::restore();
     let rooms = taskbar::hidden().then(taskbar::Rooms::now);
     taskbar::restore();
     if let Some(rooms) = rooms {
         rooms.follow_soon();
     }
+    // Last, as it waits for Explorer.
+    smooth_platform::deskicons::restore();
 }
 
 /// The guard itself.
@@ -81,6 +86,8 @@ pub fn watch(pid: u32) {
     };
     if !running() {
         smooth_platform::wins::peek(None);
+        // It may not have had the time.
+        crate::app::wipe_stash();
     }
     put_back();
     let row = end.and_then(|(code, lived)| again(code, lived, before));
@@ -88,9 +95,9 @@ pub fn watch(pid: u32) {
         let _ = Command::new(exe).env(CRASHES, row.to_string()).spawn();
         return;
     }
-    // Explorer itself may be down, or just starting. Wait until there is a taskbar to give back.
+    // Explorer itself may be down, or just starting. Wait until there is a taskbar to give back, and icons.
     for _ in 0..300 {
-        if !taskbar::hidden() || running() {
+        if !taskbar::hidden() && !smooth_platform::deskicons::lent() || running() {
             break;
         }
         put_back();

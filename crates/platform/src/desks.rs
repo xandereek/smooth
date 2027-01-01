@@ -2,8 +2,8 @@
 //! are only its shortcuts.
 use crate::keys::shortcut;
 use crate::{util, Post};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_OBJECT_0};
 use windows::Win32::System::Registry::*;
@@ -30,6 +30,19 @@ impl Default for Desks {
         Self { all: vec![Desk::default()], shown: 0 }
     }
 }
+impl Desks {
+    /// Without that one. Whoever was there is then on the one before it, or on the new first one.
+    pub fn leave(&mut self, n: usize) {
+        if n < self.all.len() && self.all.len() > 1 {
+            self.all.remove(n);
+            self.shown -= (self.shown > 0 && n <= self.shown) as usize;
+        }
+    }
+    /// How many steps it is to that one.
+    fn way(&self, id: &str) -> Option<isize> {
+        self.all.iter().position(|d| d.id == id).map(|n| n as isize - self.shown as isize)
+    }
+}
 
 fn guid(b: &[u8; 16]) -> String {
     let (a, b, c, d) = (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), u16::from_le_bytes([b[4], b[5]]), u16::from_le_bytes([b[6], b[7]]), &b[8..]);
@@ -45,7 +58,8 @@ fn sort_out(ids: &[u8], shown: &[u8], name: impl Fn(&str) -> String) -> Desks {
     }
     Desks { all, shown: ids.iter().position(|i| i == shown).unwrap_or(0) }
 }
-fn read() -> Desks {
+/// Which there are right now. Quick enough to be asked when a panel opens.
+pub fn read() -> Desks {
     let bytes = |name| util::reg_bytes(HKEY_CURRENT_USER, PLACE, name).unwrap_or_default();
     let name = |id: &str| util::reg_text(HKEY_CURRENT_USER, &format!(r"{PLACE}\Desktops\{id}"), "Name").unwrap_or_default().trim().into();
     sort_out(&bytes("VirtualDesktopIDs"), &bytes("CurrentVirtualDesktop"), name)
@@ -75,6 +89,13 @@ impl Drop for Watch {
         }
     }
 }
+/// When another one was shown, as long as somebody watches.
+static MOVED: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long ago that was.
+pub fn moved() -> Option<Duration> {
+    MOVED.lock().unwrap().map(|t| t.elapsed())
+}
+
 /// Tells at once which there are, and again after every change. Sleeps in between.
 pub fn watch(post: Post<Desks>) -> Option<Watch> {
     let stop = Arc::new(Event::new()?);
@@ -91,6 +112,9 @@ pub fn watch(post: Post<Desks>) -> Option<Watch> {
             let armed = RegNotifyChangeKeyValue(key, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(changed.0), true).is_ok();
             let now = read();
             if last.as_ref() != Some(&now) {
+                if last.as_ref().is_some_and(|l: &Desks| l.shown != now.shown) {
+                    *MOVED.lock().unwrap() = Some(Instant::now());
+                }
                 last = Some(now.clone());
                 post(now);
             }
@@ -127,6 +151,39 @@ pub fn add() -> bool {
 pub fn close() -> bool {
     shortcut(&[VK_LCONTROL, VK_LWIN], VK_F4)
 }
+/// Close any of them. Windows can only close the one that is shown, so this goes there and back. Waits for Windows at each step,
+/// so not for the thread of the interface.
+pub fn close_one(id: &str) -> bool {
+    let d = read();
+    let home = d.all[d.shown].id.clone();
+    let done = reach(id) && close() && settles(|d| d.way(id).is_none());
+    // Back also if it did not work.
+    if home != id {
+        reach(&home);
+    }
+    done
+}
+fn reach(id: &str) -> bool {
+    loop {
+        let d = read();
+        match d.way(id) {
+            None => return false,
+            Some(0) => return true,
+            Some(by) => {
+                if !shortcut(&[VK_LCONTROL, VK_LWIN], if by > 0 { VK_RIGHT } else { VK_LEFT }) || !settles(|now| now.shown != d.shown) {
+                    return false;
+                }
+            }
+        }
+    }
+}
+/// Wait until Windows has written that down, a second at most.
+fn settles(done: impl Fn(&Desks) -> bool) -> bool {
+    (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        done(&read())
+    })
+}
 pub fn task_view() -> bool {
     shortcut(&[VK_LWIN], VK_TAB)
 }
@@ -147,6 +204,24 @@ mod tests {
         assert_eq!((d.all.len(), d.shown), (2, 1));
         assert_eq!(sort_out(&one, &[], name).shown, 0);
         assert_eq!(sort_out(&[], &two, name), Desks::default(), "nobody has made a second one yet");
+    }
+    #[test]
+    fn a_closed_desktop_leaves_its_neighbour() {
+        let desk = |id: &str| Desk { id: id.into(), name: String::new() };
+        let without = |shown, n| {
+            let mut d = Desks { all: ["a", "b", "c"].map(desk).into(), shown };
+            d.leave(n);
+            (d.all.iter().map(|d| d.id.clone()).collect::<String>(), d.shown)
+        };
+        assert_eq!(without(1, 2), ("ab".into(), 1), "one behind it");
+        assert_eq!(without(1, 0), ("bc".into(), 0), "one before it: still the same");
+        assert_eq!(without(1, 1), ("ac".into(), 0), "itself: the one before");
+        assert_eq!(without(0, 0), ("bc".into(), 0));
+        let mut last = Desks::default();
+        last.leave(0);
+        assert_eq!(last, Desks::default(), "there is always one");
+        let d = Desks { all: ["a", "b", "c"].map(desk).into(), shown: 2 };
+        assert_eq!((d.way("a"), d.way("c"), d.way("x")), (Some(-2), Some(0), None));
     }
     #[test]
     fn watching_ends_when_nobody_cares() {

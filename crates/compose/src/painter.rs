@@ -38,6 +38,24 @@ pub struct TextStyle {
 
 type Key = (u32, u16, Align, bool, bool, bool);
 
+/// One of the two arrows of the sign that skips: how long it is and half its height, how far the second one is behind the first,
+/// and how round their corners are.
+pub(crate) const ARROW: (f32, f32) = (0.53, 0.35);
+pub(crate) const BEHIND: f32 = 0.48;
+pub(crate) const ROUND: f32 = 0.11;
+/// The signs of music, drawn by us: those in the font of Windows are thin and have sharp corners, and skip with a bar at the end.
+/// Each is made of parts, given by their corners for a sign that is 1 high.
+fn music(glyph: char) -> Option<Vec<Vec<(f32, f32)>>> {
+    let arrow = |x: f32, way: f32| vec![(x, -ARROW.1), (x + ARROW.0 * way, 0.0), (x, ARROW.1)];
+    let bar = |x: f32| vec![(x, -0.42), (x + 0.23, -0.42), (x + 0.23, 0.42), (x, 0.42)];
+    Some(match glyph {
+        '\u{f5b0}' => vec![vec![(-0.32, -0.44), (0.46, 0.0), (-0.32, 0.44)]],
+        '\u{f8ae}' => vec![bar(-0.31), bar(0.08)],
+        '\u{f8ad}' => vec![arrow(-BEHIND, 1.0), arrow(0.0, 1.0)],
+        '\u{f8ac}' => vec![arrow(BEHIND, -1.0), arrow(0.0, -1.0)],
+        _ => return None,
+    })
+}
 /// The sign that points the other way, for those that mean "back" and "further".
 fn turned(glyph: char) -> char {
     match glyph {
@@ -59,6 +77,8 @@ pub struct Shared {
     /// The first of the ten digits that numbers are shown with.
     zero: Cell<char>,
     round: ID2D1StrokeStyle,
+    /// The signs themselves, once one of them is to be heavier than the font has it.
+    face: std::cell::OnceCell<Option<IDWriteFontFace>>,
     /// Figures of equal width, so clocks and percentages do not wobble.
     tabular: IDWriteTypography,
     widths: RefCell<Widths>,
@@ -66,10 +86,23 @@ pub struct Shared {
     cut: RefCell<Option<std::collections::BTreeSet<String>>>,
 }
 
-/// The size of a line of text, by its text, size, weight and digits.
-type Widths = HashMap<(String, u32, u16, char), (f32, f32)>;
+/// The size of a text, by itself, its size, weight and digits, and the width it is broken at.
+type Widths = HashMap<(String, u32, u16, char, u32), (f32, f32)>;
 
 impl Shared {
+    fn icon_face(&self) -> Option<IDWriteFontFace> {
+        if self.old_icons {
+            return None;
+        }
+        unsafe {
+            let (mut all, mut i, mut there) = (None, 0, BOOL(0));
+            self.dwrite.GetSystemFontCollection(&mut all, false).ok()?;
+            let all: IDWriteFontCollection = all?;
+            all.FindFamilyName(&HSTRING::from(ICONS), &mut i, &mut there).ok()?;
+            let font = all.GetFontFamily(i).ok()?.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL).ok()?;
+            there.as_bool().then(|| font.CreateFontFace().ok()).flatten()
+        }
+    }
     pub(crate) fn new(factory: &ID2D1Factory1) -> Result<Self> {
         unsafe {
             let cap = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 1.0, ..Default::default() };
@@ -87,6 +120,7 @@ impl Shared {
                 locale: Default::default(),
                 zero: Cell::new('0'),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
+                face: Default::default(),
             };
             s.old_icons = !s.has_family(ICONS);
             Ok(s)
@@ -195,20 +229,18 @@ impl Shared {
         self.measured(text, size, weight, wrap, self.zero.get())
     }
     fn measured(&self, text: &str, size: f32, weight: u16, wrap: Option<f32>, zero: char) -> (f32, f32) {
-        let key = (text.to_string(), (size * 100.0) as u32, weight, zero);
-        if let Some(m) = self.widths.borrow().get(&key).filter(|_| wrap.is_none()) {
+        let key = (text.to_string(), (size * 100.0) as u32, weight, zero, wrap.unwrap_or(0.0).to_bits());
+        if let Some(m) = self.widths.borrow().get(&key) {
             return *m;
         }
         let mut m = DWRITE_TEXT_METRICS::default();
         let Ok(()) = self.layout(&shown(text, zero, false), size, weight, wrap).and_then(|l| unsafe { l.GetMetrics(&mut m) }) else { return (0.0, 0.0) };
         let out = (m.widthIncludingTrailingWhitespace, m.height);
-        if wrap.is_none() {
-            let mut w = self.widths.borrow_mut();
-            if w.len() > 2000 {
-                w.clear();
-            }
-            w.insert(key, out);
+        let mut w = self.widths.borrow_mut();
+        if w.len() > 2000 {
+            w.clear();
         }
+        w.insert(key, out);
         out
     }
     /// How far below the middle of the line its letters stand.
@@ -345,6 +377,11 @@ fn v2(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
 }
 
+/// How the light runs along the edge of something made of glass.
+pub(crate) fn rim(col: Color) -> [(f32, Color); 4] {
+    [(0.0, 1.0), (0.3, 0.4), (0.6, 0.2), (1.0, 0.7)].map(|(at, k)| (at, col.alpha(col.a * k)))
+}
+
 impl<'a> Painter<'a> {
     pub(crate) fn new(dc: &'a ID2D1DeviceContext, gfx: &'a Gfx, base: Matrix3x2, scale: f32, size: (f32, f32)) -> Self {
         unsafe {
@@ -405,8 +442,19 @@ impl<'a> Painter<'a> {
     }
     fn gradient(&self, stops: &[(f32, Color)], a: (f32, f32), b: (f32, f32)) -> Option<ID2D1LinearGradientBrush> {
         unsafe {
-            let s: Vec<_> = stops.iter().map(|s| D2D1_GRADIENT_STOP { position: s.0, color: c(s.1) }).collect();
-            let col = self.dc.cast::<ID2D1RenderTarget>().ok()?.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+            let mut known = self.gfx.gradients.borrow_mut();
+            let col = match known.iter().find(|g| g.0 == stops) {
+                Some(g) => g.1.clone(),
+                None => {
+                    let s: Vec<_> = stops.iter().map(|s| D2D1_GRADIENT_STOP { position: s.0, color: c(s.1) }).collect();
+                    let col = self.dc.cast::<ID2D1RenderTarget>().ok()?.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+                    if known.len() > 40 {
+                        known.clear();
+                    }
+                    known.push((stops.to_vec(), col.clone()));
+                    col
+                }
+            };
             self.dc.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: v2(a.0, a.1), endPoint: v2(b.0, b.1) }, None, &col).ok()
         }
     }
@@ -421,6 +469,9 @@ impl<'a> Painter<'a> {
         }
     }
     pub fn fill_gradient(&self, a: Rect, radius: f32, stops: &[(f32, Color)], horizontal: bool) {
+        if !self.sees(a) {
+            return;
+        }
         let q = radius.min(a.w / 2.0).min(a.h / 2.0);
         let start = (self.at_x(a.x), a.y);
         let end = if horizontal { (self.at_x(a.right()), a.y) } else { (start.0, a.bottom()) };
@@ -429,7 +480,24 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b) }
         }
     }
+    /// The edge of something made of glass: lit from the upper left, and the light comes out again on the opposite side.
+    pub fn rim(&self, a: Rect, radius: f32, col: Color) {
+        if col.a <= 0.0 || !self.sees(a) {
+            return;
+        }
+        const WIDTH: f32 = 1.0;
+        let a = self.at(a).inset(WIDTH / 2.0, WIDTH / 2.0);
+        let q = (radius - WIDTH / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
+        // Across the short side, so that a long row is lit like a small one.
+        let (x, y, by) = (a.cx(), a.cy(), a.w.min(a.h) / 2.0);
+        if let Some(b) = self.gradient(&rim(col), (x - by, y - by), (x + by, y + by)) {
+            unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r(a), radiusX: q, radiusY: q }, &b, WIDTH, None) }
+        }
+    }
     pub fn stroke(&self, a: Rect, radius: f32, width: f32, col: Color) {
+        if !self.sees(a) {
+            return;
+        }
         let a = self.at(a).inset(width / 2.0, width / 2.0);
         let q = (radius - width / 2.0).max(0.0).min(a.w / 2.0).min(a.h / 2.0);
         if let Some(b) = self.brush(col) {
@@ -590,10 +658,39 @@ impl<'a> Painter<'a> {
     pub fn height(&self, s: &str, size: f32, weight: u16, w: f32) -> f32 {
         self.gfx.shared.measured(s, size, weight, Some(w), self.zero()).1
     }
+    /// A filled shape with these corners, each of them round.
+    pub fn solid(&self, corners: &[(f32, f32)], round: f32, col: Color) {
+        let point = |i: usize| {
+            let r = self.at(rect(corners[i % corners.len()].0, corners[i % corners.len()].1, 0.0, 0.0));
+            (r.x, r.y)
+        };
+        // So far from one corner towards another.
+        let towards = |(ax, ay): (f32, f32), (bx, by): (f32, f32)| {
+            let far = (bx - ax).hypot(by - ay).max(0.001);
+            let k = (round / far).min(0.5);
+            v2(ax + (bx - ax) * k, ay + (by - ay) * k)
+        };
+        let g = self.path(|s| unsafe {
+            let n = corners.len();
+            s.BeginFigure(towards(point(0), point(n - 1)), D2D1_FIGURE_BEGIN_FILLED);
+            for i in 0..n {
+                let (at, next) = (point(i), point(i + 1));
+                s.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: v2(at.0, at.1), point2: towards(at, next) });
+                s.AddLine(towards(next, at));
+            }
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        if let (Some(g), Some(b)) = (g, self.brush(col)) {
+            unsafe { self.dc.FillGeometry(&g, &b, None) }
+        }
+    }
     /// A glyph from the system icon font, centred in `a`.
     pub fn icon(&self, glyph: char, a: Rect, size: f32, col: Color) {
         if !self.sees(a) {
             return;
+        }
+        if let Some(sign) = music(if self.mirrored { turned(glyph) } else { glyph }) {
+            return sign.iter().for_each(|part| self.solid(&part.iter().map(|(x, y)| (a.cx() + x * size, a.cy() + y * size)).collect::<Vec<_>>(), size * ROUND, col));
         }
         let Some(b) = self.brush(col) else { return };
         unsafe {
@@ -613,6 +710,46 @@ impl<'a> Painter<'a> {
                 }
             }
             self.dc.DrawText(text, &f, &r(grow), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+    /// The same with thicker lines, for a sign that stands for itself.
+    pub fn heavy(&self, glyph: char, a: Rect, size: f32, col: Color) {
+        if !self.sees(a) {
+            return;
+        }
+        let sign = if self.mirrored { turned(glyph) } else { glyph };
+        let Some(g) = Some(sign).filter(|s| music(*s).is_none()).and_then(|s| self.outline(s, a.center(size, size))) else { return self.icon(glyph, a, size, col) };
+        // One shape, or a colour that lets something through would be thicker where the two lie over each other.
+        if let Some(b) = self.brush(col) {
+            unsafe { self.dc.FillGeometry(&g, &b, None) }
+        }
+    }
+    /// The outline of a sign that fills `a`, with thicker lines.
+    fn outline(&self, sign: char, a: Rect) -> Option<ID2D1Geometry> {
+        let (sh, r) = (&self.gfx.shared, self.at(a));
+        let face = sh.face.get_or_init(|| sh.icon_face()).as_ref()?;
+        unsafe {
+            let (code, mut index) = (sign as u32, 0u16);
+            face.GetGlyphIndices(&code, 1, &mut index).ok()?;
+            if index == 0 {
+                return None;
+            }
+            let plain = self.gfx.factory.CreatePathGeometry().ok()?;
+            let sink = plain.Open().ok()?;
+            face.GetGlyphRunOutline(r.w, &index, None, None, 1, false, false, &sink).ok()?;
+            sink.Close().ok()?;
+            // It stands on the line below its square.
+            let there = Matrix3x2::translation(r.x, r.bottom());
+            let thick = self.gfx.factory.CreatePathGeometry().ok()?;
+            let sink = thick.Open().ok()?;
+            let rim = self.gfx.factory.CreatePathGeometry().ok()?;
+            let edge = rim.Open().ok()?;
+            plain.Widen(r.w * 0.03, &sh.round, Some(&there), 0.01, &edge).ok()?;
+            edge.Close().ok()?;
+            let moved = self.gfx.factory.CreateTransformedGeometry(&plain, &there).ok()?;
+            moved.CombineWithGeometry(&rim, D2D1_COMBINE_MODE_UNION, None, 0.01, &sink).ok()?;
+            sink.Close().ok()?;
+            thick.cast().ok()
         }
     }
     fn upload(&self, b: &Bitmap) -> Option<ID2D1Bitmap1> {
@@ -641,14 +778,18 @@ impl<'a> Painter<'a> {
     }
     /// The image covering `a` (cropped, never stretched), with rounded corners.
     pub fn image(&self, b: &Bitmap, a: Rect, radius: f32, opacity: f32) {
+        self.image_through(b, a, a, radius, opacity);
+    }
+    /// Of an image that covers `all`, only what lies in `a`.
+    pub fn image_through(&self, b: &Bitmap, all: Rect, a: Rect, radius: f32, opacity: f32) {
         if !self.sees(a) {
             return;
         }
         let Some(img) = self.upload(b) else { return };
-        let a = self.at(a);
-        let k = (a.w / b.w as f32).max(a.h / b.h as f32);
+        let (all, a) = (self.at(all), self.at(a));
+        let k = (all.w / b.w as f32).max(all.h / b.h as f32);
         let (w, h) = (b.w as f32 * k, b.h as f32 * k);
-        let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: a.cx() - w / 2.0, M32: a.cy() - h / 2.0 };
+        let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: all.cx() - w / 2.0, M32: all.cy() - h / 2.0 };
         unsafe {
             let props = D2D1_BITMAP_BRUSH_PROPERTIES1 { extendModeX: D2D1_EXTEND_MODE_CLAMP, extendModeY: D2D1_EXTEND_MODE_CLAMP, interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC };
             let bp = D2D1_BRUSH_PROPERTIES { opacity, transform: m };
@@ -669,15 +810,38 @@ impl<'a> Painter<'a> {
     }
     /// Draw inside `r` as if it were a painter of its own.
     pub fn inner(&mut self, r: Rect, draw: impl FnOnce(&mut Painter)) {
+        self.shrunk(r, 1.0, draw);
+    }
+    /// The same, with everything `k` times as large.
+    pub fn shrunk(&mut self, r: Rect, k: f32, draw: impl FnOnce(&mut Painter)) {
         let r = self.at(r);
-        let base = Matrix3x2 { M31: self.base.M31 + r.x * self.scale, M32: self.base.M32 + r.y * self.scale, ..self.base };
-        let mut p = Painter::new(self.dc, self.gfx, base, self.scale, (r.w, r.h));
+        let base = Matrix3x2 { M11: self.base.M11 * k, M22: self.base.M22 * k, M31: self.base.M31 + r.x * self.scale, M32: self.base.M32 + r.y * self.scale, ..self.base };
+        let mut p = Painter::new(self.dc, self.gfx, base, self.scale * k, (r.w / k, r.h / k));
         // Things may stick out of `r`, so only the outer limits count.
-        p.seen = self.seen.offset(-r.x, -r.y);
+        let seen = self.seen.offset(-r.x, -r.y);
+        p.seen = rect(seen.x / k, seen.y / k, seen.w / k, seen.h / k);
         p.mirrored = self.mirrored;
         draw(&mut p);
         drop(p);
         unsafe { self.dc.SetTransform(&self.base) }
+    }
+    /// Nothing of what is drawn sticks out of `a` with its round corners.
+    pub fn within(&mut self, a: Rect, radius: f32, draw: impl FnOnce(&mut Painter)) {
+        let shape = D2D1_ROUNDED_RECT { rect: r(self.at(a)), radiusX: radius, radiusY: radius };
+        let Ok(shape) = (unsafe { self.gfx.factory.CreateRoundedRectangleGeometry(&shape) }) else { return };
+        let layer = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: r(rect(-1e6, -1e6, 2e6, 2e6)),
+            geometricMask: std::mem::ManuallyDrop::new(shape.cast().ok()),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 },
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe { self.dc.PushLayer(&layer, None) }
+        drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
+        draw(self);
+        unsafe { self.dc.PopLayer() }
     }
     pub fn clip(&mut self, a: Rect) {
         let a = self.at(a);

@@ -100,6 +100,26 @@ impl Choice {
     }
 }
 
+/// What a card is at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum At {
+    /// Windows has switched it off to save power.
+    Off,
+    #[default]
+    Rest,
+    Work,
+}
+impl At {
+    /// `sleeps`: it had nothing to do lately. `off`: Windows says so, which is a little late at times.
+    pub fn of(sleeps: bool, off: bool) -> At {
+        match (sleeps, off) {
+            (false, _) => At::Work,
+            (true, true) => At::Off,
+            (true, false) => At::Rest,
+        }
+    }
+}
+
 /// How busy each card was lately. Another one can stand for all at any time, and it has its own past.
 #[derive(Default)]
 pub struct Past(HashMap<u64, VecDeque<f32>>);
@@ -125,6 +145,10 @@ impl Past {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_card_that_works_is_not_off() {
+        assert_eq!([(false, true), (false, false), (true, true), (true, false)].map(|(s, o)| At::of(s, o)), [At::Work, At::Work, At::Off, At::Rest]);
+    }
     #[test]
     fn names_say_who_works_which_engine() {
         assert_eq!(engine("pid_1328_luid_0x00000000_0x00015462_phys_0_eng_13_engtype_Video Codec 1"), Some((1328, 0x15462, 13)));

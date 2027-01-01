@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -112,6 +113,11 @@ fn data(h: HWND) -> APPBARDATA {
 }
 fn state() -> u32 {
     unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) as u32 }
+}
+/// The same from where Explorer keeps it, for when it is not there yet.
+fn stored_state() -> u32 {
+    let b = crate::util::reg_bytes(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3", "Settings");
+    b.and_then(|b| b.get(8).copied()).map_or(ABS_ALWAYSONTOP, |b| b as u32 & (ABS_AUTOHIDE | ABS_ALWAYSONTOP))
 }
 fn set_state(state: u32) {
     if let Some(h) = explorer_bars().first() {
@@ -244,9 +250,10 @@ static RETURNED: AtomicBool = AtomicBool::new(true);
 pub fn hidden() -> bool {
     note().exists()
 }
+/// Explorer may not be there yet. Then its taskbar goes when it comes, see `meet`.
 pub fn hide() {
     ask(|| {
-        let state = (!hidden()).then(state);
+        let state = (!hidden()).then(|| if main_bar() == 0 { stored_state() } else { state() });
         if state.is_some_and(|s| smooth_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
             return;
         }
@@ -272,6 +279,14 @@ pub fn cover() {
             }
         });
     }
+}
+/// Explorer has just made a taskbar and has not shown it yet. Made see-through now, nobody ever sees it.
+pub fn meet() {
+    ask(|| {
+        if !RETURNED.load(SeqCst) && hidden() {
+            explorer_bars().into_iter().for_each(clear);
+        }
+    });
 }
 /// After Explorer restarted: its new taskbar knows nothing of the old one.
 pub fn cover_again() {

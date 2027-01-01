@@ -23,6 +23,11 @@ choice!(
     Edge { Bottom, Top, Left, Right }
 );
 choice!(
+    /// What the bars beside the one of the main screen are like. `Extend`: they have the apps with a window there and the clock, so that
+    /// nothing is there twice. `Same`: all that the main one has. `Own`: each can be arranged by itself.
+    Others { Extend, Same, Own }
+);
+choice!(
     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
     /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
     AppsOn { Everywhere, MainAndOwn, Own }
@@ -34,6 +39,10 @@ choice!(
 choice!(
     /// Which apps show their windows while somebody points at them.
     Previews { Always, Several, Never }
+);
+choice!(
+    /// What the preview of the app that plays shows: its window, the cover of the song, or the window with the cover in a corner.
+    PlayerPreview { Window, Cover, Both }
 );
 choice!(
     /// What is under the icon of an open app. Without marks there is still one when the app wants attention.
@@ -64,12 +73,28 @@ choice!(
     Hide { Never, Covered, Always }
 );
 choice!(
+    /// The light at the edge of the screen under the pointer that calls the bar. `Ambient` has the colour of the wallpaper there and
+    /// `Inverted` the opposite one; `Own` is `glow_colour`.
+    EdgeGlow { Accent, Off, Ambient, Inverted, Brighten, Darken, Own }
+);
+impl EdgeGlow {
+    pub fn needs_wallpaper(self) -> bool {
+        matches!(self, EdgeGlow::Ambient | EdgeGlow::Inverted)
+    }
+}
+choice!(
     /// Which screens tell about something new: all with a bar, the main one, or the one that is worked on.
     TellOn { All, Main, Used }
 );
 choice!(
     /// The corner of the screen where notifications have a card of their own, if any.
-    Corner { Off, TopLeft, TopRight, BottomLeft, BottomRight }
+    /// `Bar`: right above the bar at its end. In the file that is `alerts.above`.
+    Corner { Off, Bar, TopLeft, TopRight, BottomLeft, BottomRight }
+);
+choice!(
+    /// Where the volume, the brightness and other short messages show: above the middle of the lower edge, in the pill, or
+    /// where notifications do.
+    ShortAt { Bottom, Pill, News }
 );
 choice!(
     /// Which limit of an account stands for all of them.
@@ -107,6 +132,11 @@ choice!(
     /// What the pill shows while nothing is going on. `Weather` is the date until there is a forecast. `Nothing`: the pill is not on
     /// the bar until there is something to say.
     AtRest { Greeting, Date, Weather, Words, Dot, Nothing }
+);
+choice!(
+    /// Windows that are minimised or come back: the hidden bar comes out for them and they fly to their icon, they only fly there, or
+    /// it is left to Windows.
+    Minimised { ToTheBar, ToTheIcon, Off }
 );
 choice!(
     /// How the virtual desktops look on their island.
@@ -170,6 +200,20 @@ choice!(
     /// Where Start opens: out of the pill, in the middle of the screen, or at its button.
     StartAt { Pill, Middle, Button }
 );
+choice!(
+    /// Whether Start grows out of the bar, whose apps are gone while it is open, or opens over it.
+    StartGrows { Smart, Always, Never }
+);
+impl StartGrows {
+    /// `busy`: a window is in the way, or the bar was not there. Then somebody who presses the key wants to see the apps on it.
+    pub fn over(self, busy: bool) -> bool {
+        match self {
+            Self::Smart => busy,
+            Self::Always => false,
+            Self::Never => true,
+        }
+    }
+}
 choice!(
     /// What the Start button looks like. `Picture`: the one chosen for it under `icons`.
     StartButton { Smooth, Squares, Picture, Hidden }
@@ -311,6 +355,10 @@ impl Tile {
 }
 
 /// A list without the names that this version does not know. They come from a newer one, or are typos.
+fn known_keys<'a, D: Deserializer<'a>, K: DeserializeOwned + Ord, T: DeserializeOwned>(d: D) -> Result<BTreeMap<K, T>, D::Error> {
+    let all = BTreeMap::<String, toml::Value>::deserialize(d)?;
+    Ok(all.into_iter().filter_map(|(k, v)| Some((toml::Value::String(k).try_into().ok()?, v.try_into().ok()?))).collect())
+}
 fn known<'a, D: Deserializer<'a>, T: DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
     Ok(Vec::<toml::Value>::deserialize(d)?.into_iter().filter_map(|v| v.try_into().ok()).collect())
 }
@@ -403,6 +451,47 @@ fn percent<'a, D: serde::Deserializer<'a>>(d: D) -> Result<f32, D::Error> {
     })
 }
 
+/// What makes room where the bar would lie on icons of the desktop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IconsBelow {
+    /// The icons go aside, and back when the bar is gone.
+    #[default]
+    Icons,
+    /// The islands go beside them.
+    Islands,
+    Leave,
+}
+/// Up to 0.8.1 only the islands could, when asked to. For everybody else the icons do now.
+fn icons_below<'a, D: Deserializer<'a>>(d: D) -> Result<IconsBelow, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Below {
+        On(bool),
+        Kind(IconsBelow),
+    }
+    Ok(match Below::deserialize(d)? {
+        Below::On(true) => IconsBelow::Islands,
+        Below::On(false) => IconsBelow::Icons,
+        Below::Kind(k) => k,
+    })
+}
+
+/// Up to 0.9 the glow was only on or off.
+fn edge_glow<'a, D: Deserializer<'a>>(d: D) -> Result<EdgeGlow, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Glow {
+        On(bool),
+        Kind(EdgeGlow),
+    }
+    Ok(match Glow::deserialize(d)? {
+        Glow::On(true) => EdgeGlow::Accent,
+        Glow::On(false) => EdgeGlow::Off,
+        Glow::Kind(k) => k,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct General {
@@ -415,6 +504,8 @@ pub struct General {
     pub replace_taskbar: bool,
     pub win_key: bool,
     pub alt_tab: bool,
+    /// Win+Tab opens our switcher with the desktops, and it stays until something is chosen.
+    pub win_tab: bool,
     pub media_keys: bool,
     /// Win+V opens our list of copied things.
     pub clips_key: bool,
@@ -456,6 +547,12 @@ pub struct Look {
     pub glass: Glass,
     /// In Liquid Glass mode, refract live windows behind the bar (`true`) or only the wallpaper (`false`).
     pub liquid_live: bool,
+    /// How many pictures a second Liquid Glass draws at most while it moves, and how many while power is saved. 0 is as many as
+    /// the screen shows. What Windows moves for us goes at the rate of the screen in any case.
+    pub max_fps: u32,
+    pub max_fps_saving: u32,
+    /// Liquid Glass stays while power is saved, over the wallpaper.
+    pub glass_saving: bool,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
     /// How dark the shadows are, in per cent. At 0 there are none.
@@ -472,34 +569,42 @@ pub struct Look {
     pub marquee: bool,
     pub saving: Saving,
     pub album_colour: bool,
+    /// Selecting icons on the desktop pulls glass over them, and not the rectangle of Windows.
+    pub glass_selection: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
     pub edge: Edge,
-    /// The islands in the middle, and those at the two ends of the screen, each from left to right. None is there twice.
-    pub order: Vec<Island>,
-    pub left: Vec<Island>,
-    pub right: Vec<Island>,
+    /// The islands of the main screen.
+    #[serde(flatten)]
+    pub rows: Rows,
     /// Neither islands nor apps can be dragged to another place.
     pub locked: bool,
     pub all_screens: bool,
     /// What is different on single screens, by a name that stays the same when the computer starts again.
     pub screens: BTreeMap<String, OnScreen>,
     /// Only with a bar on every screen.
+    pub others: Others,
+    /// Only where each screen has a bar of its own, see `whose_apps`.
     pub apps_on: AppsOn,
     /// Open panels beside the bar without moving its islands.
     pub floating_panels: bool,
     pub hide: Hide,
     /// The edge lights up under the pointer that calls the bar.
-    pub edge_glow: bool,
+    #[serde(deserialize_with = "edge_glow")]
+    pub edge_glow: EdgeGlow,
+    /// `#rrggbb`, for a glow in a colour of one's own.
+    pub glow_colour: String,
     /// A thin line stays at the edge while the bar is hidden.
     pub line: bool,
     /// It comes out while a program wants the user.
     pub on_alert: bool,
     /// Only while the bar never hides.
     pub reserve_space: bool,
+    #[serde(alias = "beside_icons", deserialize_with = "icons_below")]
+    pub icons_below: IconsBelow,
     /// How far the bar is from the edge of the screen, in units of the interface.
     pub distance: f32,
     pub backing: Backing,
@@ -510,6 +615,7 @@ pub struct Bar {
     pub growth: f32,
     /// Icons hop on a click, while an app starts and when it wants attention.
     pub hop: bool,
+    pub minimised: Minimised,
     /// Icons that are full squares, such as those of many games, get round corners.
     pub round_icons: bool,
     /// Behind the apps.
@@ -528,9 +634,13 @@ pub struct Bar {
     /// The numbers and small pictures programs put on their icons, such as unread messages.
     pub badges: bool,
     pub previews: Previews,
+    pub player_preview: PlayerPreview,
     /// Show a window whole while pointing at its preview.
     pub peek: bool,
     pub meters: Meters,
+    /// Those that are not like the rest.
+    #[serde(deserialize_with = "known_keys")]
+    pub forms: BTreeMap<Island, Meters>,
     pub disk: DiskShows,
     /// Which drive the disk island is about, by its letter. Empty is the first one, `all` all of them together.
     pub drive: String,
@@ -567,16 +677,56 @@ pub struct Bar {
     pub tray_arrow: bool,
 }
 
+/// The islands in the middle of a bar, and those at the two ends of the screen, each from left to right. None is there twice.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rows {
+    pub order: Vec<Island>,
+    pub left: Vec<Island>,
+    pub right: Vec<Island>,
+}
+impl Default for Rows {
+    fn default() -> Self {
+        use Island::*;
+        Self { order: vec![Apps], left: vec![Pill], right: vec![Status] }
+    }
+}
+// Most of the program knows one bar, and asks that.
+impl std::ops::Deref for Bar {
+    type Target = Rows;
+    fn deref(&self) -> &Rows {
+        &self.rows
+    }
+}
+impl std::ops::DerefMut for Bar {
+    fn deref_mut(&mut self) -> &mut Rows {
+        &mut self.rows
+    }
+}
+
 /// Where a screen differs from the others. What is not said here follows the settings for all of them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OnScreen {
+    /// What the screen says it is, to know it again at another socket. See `screens::recognise`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub edid: String,
     /// There is no bar on it.
     pub off: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hide: Option<Hide>,
-    /// Islands that are left out there.
-    pub without: Vec<Island>,
+    /// The islands it has with `Others::Own`, while it is not the main one. Until it is arranged it has those of the main one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows: Option<Rows>,
+    /// Up to 0.8 a screen could only leave islands out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    without: Vec<Island>,
+}
+impl OnScreen {
+    /// Nothing is different there.
+    fn plain(&self) -> bool {
+        *self == OnScreen { edid: self.edid.clone(), ..Default::default() }
+    }
 }
 
 impl Bar {
@@ -615,96 +765,53 @@ impl Bar {
     pub fn on_screen(&mut self, screen: &str, f: impl FnOnce(&mut OnScreen)) {
         let mut s = self.screens.remove(screen).unwrap_or_default();
         f(&mut s);
-        if s != OnScreen::default() {
+        if !s.plain() {
             self.screens.insert(screen.to_owned(), s);
         }
     }
     pub fn hide_on(&self, screen: &str) -> Hide {
         self.screens.get(screen).and_then(|s| s.hide).unwrap_or(self.hide)
     }
-    /// Whether an island that is on the bar is on that of this screen too.
-    pub fn is_on(&self, i: Island, screen: &str) -> bool {
-        self.screens.get(screen).is_none_or(|s| !s.without.contains(&i))
+    /// The islands of a screen.
+    pub fn rows_on(&self, screen: &str, main: bool) -> &Rows {
+        let own = self.screens.get(screen).and_then(|s| s.rows.as_ref());
+        own.filter(|_| !main && self.others == Others::Own).unwrap_or(&self.rows)
+    }
+    /// The same to change them. Only a screen with a bar of its own gets islands of its own by that.
+    pub fn rows_mut(&mut self, screen: &str, main: bool) -> &mut Rows {
+        if main || self.others != Others::Own {
+            return &mut self.rows;
+        }
+        let all = &self.rows;
+        self.screens.entry(screen.to_owned()).or_default().rows.get_or_insert_with(|| all.clone())
+    }
+    /// What of that is there, from left to right.
+    pub fn islands_on(&self, screen: &str, main: bool) -> impl Iterator<Item = Island> + '_ {
+        // The pill is what tells what is new. At rest it is not there, see `State::pill_away`.
+        let few = !main && self.others == Others::Extend;
+        self.rows_on(screen, main).islands().filter(move |i| !few || i.fixed())
+    }
+    /// Is an island on any bar?
+    pub fn has(&self, i: Island) -> bool {
+        let own = self.screens.values().filter(|_| self.others == Others::Own).filter_map(|s| s.rows.as_ref());
+        std::iter::once(&self.rows).chain(own).any(|r| r.zone(i).is_some())
+    }
+    /// Which apps the bar of each screen has.
+    pub fn whose_apps(&self) -> AppsOn {
+        match self.others {
+            Others::Extend => AppsOn::Own,
+            Others::Same => AppsOn::Everywhere,
+            Others::Own => self.apps_on,
+        }
     }
     /// The rows of the bar, in the order in which they are on the screen.
     pub const ZONES: [Zone; 3] = [Zone::Left, Zone::Middle, Zone::Right];
-    pub fn row(&self, z: Zone) -> &Vec<Island> {
-        match z {
-            Zone::Left => &self.left,
-            Zone::Middle => &self.order,
-            Zone::Right => &self.right,
-        }
-    }
-    fn row_mut(&mut self, z: Zone) -> &mut Vec<Island> {
-        match z {
-            Zone::Left => &mut self.left,
-            Zone::Middle => &mut self.order,
-            Zone::Right => &mut self.right,
-        }
-    }
-    /// Every island that is switched on, from left to right.
-    pub fn islands(&self) -> impl Iterator<Item = Island> + '_ {
-        Self::ZONES.into_iter().flat_map(|z| self.row(z).iter().copied())
-    }
-    /// Which row an island is in, if it is on the bar at all.
-    pub fn zone(&self, i: Island) -> Option<Zone> {
-        Self::ZONES.into_iter().find(|z| self.row(*z).contains(&i))
-    }
-    /// Show an island in that row, or take it off the bar. A new one joins on the side of the middle, so that
-    /// whatever is in the corner stays there. Only the button for the desktop belongs into the corner itself.
-    pub fn put(&mut self, i: Island, to: Option<Zone>) {
-        if self.zone(i) == to {
-            return;
-        }
-        for z in Self::ZONES {
-            self.row_mut(z).retain(|x| *x != i);
-        }
-        let Some(z) = to else { return };
-        let row = self.row_mut(z);
-        row.insert(if z == Zone::Right && i != Island::ShowDesktop { 0 } else { row.len() }, i);
-    }
-    /// Move an island into a row, behind another one there, or to its beginning.
-    pub fn move_to(&mut self, i: Island, to: Zone, after: Option<Island>) {
-        for z in Self::ZONES {
-            self.row_mut(z).retain(|x| *x != i);
-        }
-        let row = self.row_mut(to);
-        let at = after.and_then(|a| row.iter().position(|x| *x == a)).map_or(0, |n| n + 1);
-        row.insert(at, i);
-    }
-    /// Which of the ready-made layouts this is, in whatever order the islands are.
-    pub fn layout(&self) -> Option<Layout> {
-        if self.left.is_empty() && self.right.iter().all(|i| *i == Island::ShowDesktop) {
-            return Some(Layout::Middle);
-        }
-        let at = [Island::Apps, Island::Pill, Island::Status].map(|i| self.zone(i));
-        (at == [Some(Zone::Left), Some(Zone::Middle), Some(Zone::Right)]).then_some(Layout::Windows)
-    }
-    /// Put the islands that are there into the places of a ready-made layout. Nothing changes if it is this one already.
-    pub fn arrange(&mut self, to: Layout) {
-        if self.layout() == Some(to) {
-            return;
-        }
-        use Island::*;
-        let is = |i: &Island| self.zone(*i).is_some();
-        let widgets = || self.islands().filter(|i| !i.fixed() && !matches!(i, Tray | ShowDesktop));
-        let status = [Tray, Status].into_iter().filter(is);
-        (self.left, self.order, self.right) = match to {
-            Layout::Middle => {
-                // As at the beginning: the limits come after the apps, all the others before the clock.
-                let row = widgets().filter(|i| *i != Ai).chain(status).chain([Pill, Apps]).chain(widgets().filter(|i| *i == Ai));
-                (vec![], row.collect(), [ShowDesktop].into_iter().filter(is).collect())
-            }
-            Layout::Windows => (vec![Apps], vec![Pill], widgets().chain(status).chain([ShowDesktop]).collect()),
-        };
-    }
     /// The islands of the beginning in their places. What was pinned to the bar stays pinned.
     pub fn reset_layout(&mut self) {
-        let new = Bar::default();
-        (self.left, self.order, self.right) = (new.left, new.order, new.right);
+        self.rows = Rows::default();
         self.place_tray();
         for s in self.screens.values_mut() {
-            s.without.clear();
+            s.rows = None;
         }
     }
     /// Whether there is something for the island of the tray.
@@ -714,7 +821,8 @@ impl Bar {
     /// What is pinned needs an island. It starts next to the clock, wherever that is.
     pub fn place_tray(&mut self) {
         if self.zone(Island::Tray).is_none() && self.has_tray() {
-            let row = self.row_mut(self.zone(Island::Status).unwrap_or_default());
+            let clock = self.zone(Island::Status).unwrap_or_default();
+            let row = self.row_mut(clock);
             let at = row.iter().position(|i| *i == Island::Status).unwrap_or(0);
             row.insert(at, Island::Tray);
         }
@@ -749,21 +857,19 @@ impl Bar {
         }
     }
     fn repair(&mut self) {
-        let mut seen = std::collections::HashSet::new();
-        // Who puts an island at one end by hand need not take it out of the middle.
-        for z in [Zone::Left, Zone::Right, Zone::Middle] {
-            self.row_mut(z).retain(|i| seen.insert(*i));
-        }
-        for (must, at) in [(Island::Pill, self.order.len() / 2), (Island::Status, 0), (Island::Apps, usize::MAX)] {
-            if !seen.contains(&must) {
-                self.order.insert(at.min(self.order.len()), must);
+        self.rows.repair(&[Island::Pill, Island::Status, Island::Apps]);
+        for s in self.screens.values_mut() {
+            let without = std::mem::take(&mut s.without);
+            if !without.is_empty() {
+                let rows = s.rows.get_or_insert_with(|| self.rows.clone());
+                without.into_iter().for_each(|i| rows.put(i, None));
+            }
+            if let Some(rows) = &mut s.rows {
+                // The pill is what comes out when the rest of the bar is hidden.
+                rows.repair(&[Island::Pill]);
             }
         }
-        for s in self.screens.values_mut() {
-            // The pill is what comes out when the rest of the bar is hidden.
-            s.without.retain(|i| *i != Island::Pill);
-        }
-        self.screens.retain(|_, s| *s != OnScreen::default());
+        self.screens.retain(|_, s| !s.plain());
         let (pins, hidden, start) = (&self.pins, &self.hidden_apps, &self.start_pins);
         self.profiles.retain(|id, _| pins.iter().flatten().chain(hidden).any(|p| p == id) || start.as_ref().is_some_and(|s| s.contains(id)));
         for keys in [&mut self.tray_pins, &mut self.tray_order, &mut self.tray_hidden] {
@@ -775,6 +881,91 @@ impl Bar {
         self.growth = if self.growth.is_finite() { self.growth.clamp(Bar::GROWTH_MIN, Bar::GROWTH_MAX) } else { 1.3 };
         self.recent = self.recent.min(Bar::RECENT_MAX);
         self.icon_size = if self.icon_size.is_finite() { self.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
+    }
+}
+
+impl Rows {
+    pub fn row(&self, z: Zone) -> &Vec<Island> {
+        match z {
+            Zone::Left => &self.left,
+            Zone::Middle => &self.order,
+            Zone::Right => &self.right,
+        }
+    }
+    pub fn row_mut(&mut self, z: Zone) -> &mut Vec<Island> {
+        match z {
+            Zone::Left => &mut self.left,
+            Zone::Middle => &mut self.order,
+            Zone::Right => &mut self.right,
+        }
+    }
+    /// Every island that is switched on, from left to right.
+    pub fn islands(&self) -> impl Iterator<Item = Island> + '_ {
+        Bar::ZONES.into_iter().flat_map(|z| self.row(z).iter().copied())
+    }
+    /// Which row an island is in, if it is on the bar at all.
+    pub fn zone(&self, i: Island) -> Option<Zone> {
+        Bar::ZONES.into_iter().find(|z| self.row(*z).contains(&i))
+    }
+    /// Show an island in that row, or take it off the bar. A new one joins on the side of the middle, so that
+    /// whatever is in the corner stays there. Only the button for the desktop belongs into the corner itself.
+    pub fn put(&mut self, i: Island, to: Option<Zone>) {
+        if self.zone(i) == to {
+            return;
+        }
+        for z in Bar::ZONES {
+            self.row_mut(z).retain(|x| *x != i);
+        }
+        let Some(z) = to else { return };
+        let row = self.row_mut(z);
+        row.insert(if z == Zone::Right && i != Island::ShowDesktop { 0 } else { row.len() }, i);
+    }
+    /// Move an island into a row, behind another one there, or to its beginning.
+    pub fn move_to(&mut self, i: Island, to: Zone, after: Option<Island>) {
+        for z in Bar::ZONES {
+            self.row_mut(z).retain(|x| *x != i);
+        }
+        let row = self.row_mut(to);
+        let at = after.and_then(|a| row.iter().position(|x| *x == a)).map_or(0, |n| n + 1);
+        row.insert(at, i);
+    }
+    /// Which of the ready-made layouts this is, in whatever order the islands are.
+    pub fn layout(&self) -> Option<Layout> {
+        if self.left.is_empty() && self.right.iter().all(|i| *i == Island::ShowDesktop) {
+            return Some(Layout::Middle);
+        }
+        let at = [Island::Apps, Island::Pill, Island::Status].map(|i| self.zone(i));
+        (at == [Some(Zone::Left), Some(Zone::Middle), Some(Zone::Right)]).then_some(Layout::Windows)
+    }
+    /// Put the islands that are there into the places of a ready-made layout. Nothing changes if it is this one already.
+    pub fn arrange(&mut self, to: Layout) {
+        if self.layout() == Some(to) {
+            return;
+        }
+        use Island::*;
+        let is = |i: &Island| self.zone(*i).is_some();
+        let widgets = || self.islands().filter(|i| !i.fixed() && !matches!(i, Tray | ShowDesktop));
+        let status = [Tray, Status].into_iter().filter(is);
+        (self.left, self.order, self.right) = match to {
+            Layout::Middle => {
+                // As at the beginning: the limits come after the apps, all the others before the clock.
+                let row = widgets().filter(|i| *i != Ai).chain(status).chain([Pill, Apps]).chain(widgets().filter(|i| *i == Ai));
+                (vec![], row.collect(), [ShowDesktop].into_iter().filter(is).collect())
+            }
+            Layout::Windows => (vec![Apps], vec![Pill], widgets().chain(status).chain([ShowDesktop]).collect()),
+        };
+    }
+    fn repair(&mut self, must: &[Island]) {
+        let mut seen = std::collections::HashSet::new();
+        // Who puts an island at one end by hand need not take it out of the middle.
+        for z in [Zone::Left, Zone::Right, Zone::Middle] {
+            self.row_mut(z).retain(|i| seen.insert(*i));
+        }
+        for (i, at) in [(Island::Pill, self.order.len() / 2), (Island::Status, 0), (Island::Apps, usize::MAX)] {
+            if must.contains(&i) && !seen.contains(&i) {
+                self.order.insert(at.min(self.order.len()), i);
+            }
+        }
     }
 }
 
@@ -806,6 +997,12 @@ pub enum TrayDrop {
     Out,
     /// In a panel, to the place of that one.
     Among(String),
+}
+impl TrayDrop {
+    /// Onto the bar at that point along it. `pins`: the others there, and where the middle of each is.
+    pub fn onto<'a>(pins: impl Iterator<Item = (&'a String, f32)>, at: f32) -> TrayDrop {
+        TrayDrop::Pin(pins.filter(|p| p.1 > at).min_by(|a, b| a.1.total_cmp(&b.1)).map(|p| p.0.clone()))
+    }
 }
 
 /// A browser as one of its profiles, in the words of the windows of that profile.
@@ -840,6 +1037,16 @@ impl Bar {
     /// are so high that hardly an island would keep its place.
     pub fn floats(&self) -> bool {
         self.floating_panels || self.edge.upright()
+    }
+    /// How much a meter shows.
+    pub fn form(&self, i: Island) -> Meters {
+        self.forms.get(&i).copied().unwrap_or(self.meters)
+    }
+    pub fn set_form(&mut self, i: Island, form: Meters) {
+        self.forms.remove(&i);
+        if form != self.meters {
+            self.forms.insert(i, form);
+        }
     }
     /// How far an icon really grows: big ones have less room before they lie on their neighbours.
     pub fn grows(&self) -> f32 {
@@ -903,10 +1110,16 @@ pub struct PillCfg {
     pub quiet: Vec<String>,
     /// Keys for the music while it is pointed at.
     pub keys: bool,
-    /// Show hover media controls in a separate pill beside music instead of replacing the song inside it.
+    /// They are in a pill of their own beside the music, and not in the same one.
     pub keys_pill: bool,
+    /// They are there as long as music shows, not only while it is pointed at.
+    pub keys_always: bool,
+    /// How loud the player is, beside those keys.
+    pub volume: bool,
     /// A line that shows how far the song is.
     pub progress: bool,
+    /// How wide title and artist are. 0: as wide as they need.
+    pub song_width: f32,
     /// A click on the music opens the player alone, not all of Home.
     pub player: bool,
     /// The words of the song, line by line. They come from the internet.
@@ -947,9 +1160,23 @@ impl QuickCfg {
     }
 }
 
+/// Which list the panel of the pill opens with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Opens {
+    #[default]
+    Notifications,
+    Stash,
+    Todo,
+    /// What was open last.
+    Last,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Home {
+    /// The list on show when it opens.
+    pub opens: Opens,
     pub media: bool,
     /// The pill shows a new song for a moment, whatever else it has to say.
     pub new_songs: bool,
@@ -991,6 +1218,7 @@ pub struct SearchCfg {
     /// The Windows key and the button open the Start menu of Windows.
     pub windows_start: bool,
     pub start_at: StartAt,
+    pub start_grows: StartGrows,
     pub start_size: StartSize,
     pub pinned: bool,
     pub recent: bool,
@@ -1016,9 +1244,19 @@ pub struct Alerts {
     pub quiet_shared: bool,
     /// New ones show by themselves.
     pub in_pill: bool,
-    /// On a card there instead of in the pill.
+    /// They have an island of their own, in a gap of the bar, and leave the pill alone. So do login codes and
+    /// screenshots. Up to 0.8.1 all of them were in the pill, and files from then do not mention this.
+    pub in_gap: bool,
+    /// But right above the bar at its end, where Windows shows its own, and not between the islands. Files from before that
+    /// do not mention it, so whoever never chose a place gets it.
+    pub above: bool,
+    /// On a card there instead of on the bar.
     pub card: Corner,
-    /// Keep the banners of Windows off the screen meanwhile.
+    /// The volume, the brightness, the language of the keyboard and what else is told in a word.
+    pub short: ShortAt,
+    /// Keep the banners of Windows off the screen meanwhile. Up to 0.8.1 this was called `only_ours` and off, and every
+    /// file has that written down, whether somebody chose it or not.
+    #[serde(rename = "instead_of_banners")]
     pub only_ours: bool,
     /// Tell about a window that flashes, too.
     pub flashing: bool,
@@ -1107,6 +1345,7 @@ impl Default for General {
             replace_taskbar: true,
             win_key: true,
             alt_tab: true,
+            win_tab: true,
             media_keys: true,
             clips_key: true,
             search_key: true,
@@ -1119,12 +1358,19 @@ impl Default for General {
         }
     }
 }
+impl Look {
+    pub const FPS_MIN: u32 = 15;
+    pub const FPS_MAX: u32 = 1000;
+}
 impl Default for Look {
     fn default() -> Self {
         Self {
             theme: Theme::Auto,
             glass: Glass::Liquid,
             liquid_live: true,
+            max_fps: 0,
+            max_fps_saving: 0,
+            glass_saving: true,
             tint: 0.62,
             shadows: 75.0,
             corners: 65.0,
@@ -1137,33 +1383,35 @@ impl Default for Look {
             saving: Saving::Windows,
             marquee: true,
             album_colour: true,
+            glass_selection: true,
         }
     }
 }
 impl Default for Bar {
     fn default() -> Self {
-        use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Apps],
-            left: vec![Pill],
-            right: vec![Status],
+            rows: Rows::default(),
             locked: false,
             all_screens: true,
             screens: BTreeMap::new(),
+            others: Others::Extend,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
             hide: Hide::Covered,
-            edge_glow: true,
+            edge_glow: EdgeGlow::Accent,
+            glow_colour: "#7aa2f7".into(),
             line: false,
             on_alert: false,
             reserve_space: true,
+            icons_below: IconsBelow::Icons,
             distance: 8.0,
             backing: Backing::Off,
             icon_size: 26.0,
             magnify: true,
             growth: 1.3,
             hop: true,
+            minimised: Minimised::ToTheBar,
             round_icons: false,
             recycle_bin: false,
             middle_click_closes: true,
@@ -1176,8 +1424,10 @@ impl Default for Bar {
             jumps: true,
             badges: true,
             previews: Previews::Always,
+            player_preview: PlayerPreview::Both,
             peek: false,
             meters: Meters::Full,
+            forms: BTreeMap::new(),
             disk: DiskShows::Free,
             drive: String::new(),
             adapter: String::new(),
@@ -1228,14 +1478,34 @@ impl Default for Status {
         }
     }
 }
+impl PillCfg {
+    pub const SONG_MIN: f32 = 80.0;
+    pub const SONG_MAX: f32 = 400.0;
+}
 impl Default for PillCfg {
     fn default() -> Self {
-        Self { at_rest: AtRest::Greeting, words: String::new(), brightness: true, changes: false, music: true, quiet: vec![], keys: true, keys_pill: true, progress: true, player: true, lyrics: false }
+        Self {
+            at_rest: AtRest::Greeting,
+            words: String::new(),
+            brightness: true,
+            changes: false,
+            music: true,
+            quiet: vec![],
+            keys: true,
+            keys_pill: true,
+            keys_always: false,
+            volume: true,
+            progress: true,
+            song_width: 0.0,
+            player: true,
+            lyrics: false,
+        }
     }
 }
 impl Default for Home {
     fn default() -> Self {
         Self {
+            opens: Opens::Notifications,
             media: true,
             new_songs: false,
             timer: true,
@@ -1266,6 +1536,7 @@ impl Default for SearchCfg {
             everything: false,
             windows_start: false,
             start_at: StartAt::Pill,
+            start_grows: StartGrows::Never,
             start_size: StartSize::Normal,
             pinned: true,
             recent: true,
@@ -1296,8 +1567,11 @@ impl Default for Alerts {
             do_not_disturb: false,
             quiet_shared: true,
             in_pill: true,
+            in_gap: true,
+            above: true,
             card: Corner::Off,
-            only_ours: false,
+            short: ShortAt::Bottom,
+            only_ours: true,
             flashing: false,
             screen: TellOn::All,
             codes: true,
@@ -1345,6 +1619,15 @@ impl Ai {
         match self.count {
             Count::Left => 1.0 - used,
             Count::Used => used,
+        }
+    }
+}
+impl Alerts {
+    /// Where new ones have a card, if they are not on the bar.
+    pub fn corner(&self) -> Corner {
+        match self.card {
+            Corner::Off if self.in_gap && self.above => Corner::Bar,
+            c => c,
         }
     }
 }
@@ -1396,6 +1679,10 @@ impl Config {
             tools: section(&t, "tools"),
         };
         if let Some(b) = t.get("bar") {
+            // Up to 0.8 this was all in which bars could differ. Who has made use of it keeps what there is.
+            if b.get("others").is_none() && (c.bar.apps_on != AppsOn::Everywhere || c.bar.screens.values().any(|s| !s.without.is_empty())) {
+                c.bar.others = Others::Own;
+            }
             let valid_order = b.get("order").and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|x| x.clone().try_into::<Island>().is_ok()));
             if valid_order && c.bar.order != Bar::default().order {
                 if b.get("left").is_none() {
@@ -1452,9 +1739,18 @@ impl Config {
         for (part, fallback) in [(&mut self.look.shadows, Look::default().shadows), (&mut self.look.corners, Look::default().corners)] {
             *part = if part.is_finite() { part.clamp(0.0, 100.0).round() } else { fallback };
         }
+        for most in [&mut self.look.max_fps, &mut self.look.max_fps_saving] {
+            // Fewer than that do not look like movement.
+            *most = if *most == 0 { 0 } else { (*most).clamp(Look::FPS_MIN, Look::FPS_MAX) };
+        }
+        if Color::parse(&self.bar.glow_colour).is_none() {
+            self.bar.glow_colour = Bar::default().glow_colour;
+        }
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
         }
+        let song = &mut self.pill.song_width;
+        *song = if *song > 0.0 && song.is_finite() { song.clamp(PillCfg::SONG_MIN, PillCfg::SONG_MAX).round() } else { 0.0 };
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
         self.home.break_minutes = self.home.break_minutes.clamp(0, 60);
@@ -1561,6 +1857,33 @@ mod tests {
         q.toggle(Focus);
         q.toggle(Cast);
         assert_eq!(q.tiles, [Sound, Network, Quiet, Cast]);
+    }
+    #[test]
+    fn a_glow_that_was_on_or_off_stays_so() {
+        let glow = |v: &str| Config::parse(&format!("[bar]\nedge_glow = {v}\nline = true")).bar;
+        for (v, is) in [("true", EdgeGlow::Accent), ("false", EdgeGlow::Off), ("\"darken\"", EdgeGlow::Darken), ("\"disco\"", EdgeGlow::Accent), ("3", EdgeGlow::Accent)] {
+            assert_eq!((glow(v).edge_glow, glow(v).line), (is, true), "{v}");
+        }
+        for k in EdgeGlow::ALL {
+            let c = Config { bar: Bar { edge_glow: *k, ..Default::default() }, ..Default::default() };
+            assert_eq!(Config::parse(&c.text().unwrap()), c);
+        }
+        assert_eq!(Config::parse("[bar]\nglow_colour = 'pink'").bar.glow_colour, Bar::default().glow_colour);
+    }
+    #[test]
+    fn islands_that_kept_off_icons_still_do() {
+        let below = |line: &str| Config::parse(&format!("[bar]\n{line}\nline = true")).bar;
+        for (line, is) in [
+            ("beside_icons = true", IconsBelow::Islands),
+            ("beside_icons = false", IconsBelow::Icons),
+            ("", IconsBelow::Icons),
+            ("icons_below = 'leave'", IconsBelow::Leave),
+            ("icons_below = 'disco'", IconsBelow::Icons),
+        ] {
+            assert_eq!((below(line).icons_below, below(line).line), (is, true), "{line}");
+        }
+        let c = Config { bar: Bar { icons_below: IconsBelow::Islands, ..Default::default() }, ..Default::default() };
+        assert_eq!(Config::parse(&c.text().unwrap()), c);
     }
     #[test]
     fn a_drive_that_is_gone_can_come_back() {
@@ -1694,6 +2017,14 @@ mod tests {
         assert_eq!(b.tray_pins, ["b", "c"]);
     }
     #[test]
+    fn a_tray_icon_goes_where_it_is_let_go() {
+        let pins = ["a", "b"].map(String::from);
+        let onto = |at| TrayDrop::onto(pins.iter().zip([100.0, 132.0]), at);
+        let before = |k: &str| TrayDrop::Pin(Some(k.into()));
+        assert_eq!([20.0, 110.0, 900.0].map(onto), [before("a"), before("b"), TrayDrop::Pin(None)]);
+        assert_eq!(TrayDrop::onto([].into_iter(), 50.0), TrayDrop::Pin(None), "the first one");
+    }
+    #[test]
     fn a_tray_icon_is_pinned_or_hidden() {
         let mut b = Config::default().bar;
         b.toggle_tray_pin("a");
@@ -1817,12 +2148,15 @@ mod tests {
     fn a_screen_differs_only_where_it_was_told_to() {
         let mut c = Config::parse("[bar]\nhide = 'covered'");
         c.bar.on_screen("tv", |s| s.hide = Some(Hide::Always));
+        c.bar.put(Island::Disk, Some(Zone::Left));
         c.bar.on_screen("desk", |s| s.without = vec![Island::Disk, Island::Pill]);
+        c.bar.others = Others::Own;
         c.repair();
         let mut c = Config::parse(&toml::to_string_pretty(&c).unwrap());
         c.bar.hide = Hide::Never;
         assert_eq!((c.bar.hide_on("tv"), c.bar.hide_on("desk"), c.bar.hide_on("new")), (Hide::Always, Hide::Never, Hide::Never));
-        assert_eq!((c.bar.is_on(Island::Disk, "desk"), c.bar.is_on(Island::Pill, "desk"), c.bar.is_on(Island::Disk, "tv")), (false, true, true));
+        let on = |c: &Config, i, screen| c.bar.islands_on(screen, false).any(|o| o == i);
+        assert_eq!((on(&c, Island::Disk, "desk"), on(&c, Island::Pill, "desk"), on(&c, Island::Disk, "tv")), (false, true, true));
         c.bar.on_screen("tv", |s| s.hide = None);
         assert!(!c.bar.screens.contains_key("tv"));
         c.bar.reset_layout();
@@ -1857,6 +2191,28 @@ mod tests {
         assert_eq!(b.zone(Tray), Some(Zone::Left), "moved away later, it stays there");
     }
     #[test]
+    fn nothing_shows_twice_unless_that_is_wanted() {
+        assert!(Config::parse("[alerts]\nonly_ours = false").hides_banners(), "the old default is no choice");
+        assert!(!Config::parse("[alerts]\ninstead_of_banners = false").hides_banners());
+        assert!(!Config::parse("[alerts]\nin_pill = false").hides_banners(), "then those of Windows are all there is");
+    }
+    #[test]
+    fn new_ones_are_above_the_bar_unless_somebody_chose_a_place() {
+        let places = |s: &str| Some(Config::parse(s).alerts).map(|a| (a.in_pill, a.in_gap, a.corner())).unwrap();
+        assert_eq!(places(""), (true, true, Corner::Bar));
+        assert_eq!(places("[alerts]\nin_pill = true\ncard = \"off\""), (true, true, Corner::Bar), "the default up to 0.8.1");
+        assert_eq!(places("[alerts]\nin_gap = true\ncard = \"off\""), (true, true, Corner::Bar), "and the one after that");
+        assert_eq!(places("[alerts]\nabove = false"), (true, true, Corner::Off), "the gap");
+        assert_eq!(places("[alerts]\nin_gap = false"), (true, false, Corner::Off), "the pill");
+        assert_eq!(places("[alerts]\ncard = \"bar\"").2, Corner::Bar, "nobody writes that, and it does no harm");
+        assert_eq!(places("[alerts]\nin_pill = true\ncard = \"top-right\""), (true, true, Corner::TopRight), "a corner was chosen");
+        assert_eq!(places("[alerts]\nin_pill = false"), (false, true, Corner::Bar));
+        let pill = Config::parse("[alerts]\nin_gap = false");
+        assert_eq!(pill.alerts.short, ShortAt::Bottom);
+        assert_eq!(Config::parse("[alerts]\nshort = \"news\"").alerts.short, ShortAt::News);
+        assert_eq!((pill.alerts.in_gap, Config::parse(&pill.text().unwrap())), (false, pill));
+    }
+    #[test]
     fn the_language_of_the_keyboard_is_named_when_there_is_a_choice() {
         let status = |s: &str| Config::parse(s).status;
         let (pl, en, zh) = (0x0415_0415, 0x0409_0409, 0x0804_0804);
@@ -1884,6 +2240,25 @@ mod tests {
             assert_eq!(c.bar.order.iter().filter(|i| **i == must).count(), 1);
         }
         assert_eq!(Config::parse("not toml ["), Config::default());
+    }
+    #[test]
+    fn a_meter_can_have_a_size_of_its_own() {
+        let mut c = Config::default();
+        c.bar.set_form(Island::Cpu, Meters::Number);
+        assert_eq!((c.bar.form(Island::Cpu), c.bar.form(Island::Memory)), (Meters::Number, Meters::Full));
+        let read = Config::parse(&toml::to_string(&c).unwrap());
+        assert_eq!(read.bar.forms, c.bar.forms);
+        c.bar.set_form(Island::Cpu, Meters::Full);
+        assert!(c.bar.forms.is_empty(), "like the rest again");
+        // Something from a later version does not take the rest along.
+        let c = Config::parse("[bar]\ndistance = 3.0\n[bar.forms]\nteapot = \"full\"\ncpu = \"compact\"\ngpu = \"huge\"\n");
+        assert_eq!((c.bar.distance, c.bar.forms), (3.0, BTreeMap::from([(Island::Cpu, Meters::Compact)])));
+    }
+    #[test]
+    fn the_width_of_a_song_has_its_limits() {
+        for (wish, is) in [("0.0", 0.0), ("5.0", PillCfg::SONG_MIN), ("170.4", 170.0), ("9000.0", PillCfg::SONG_MAX), ("nan", 0.0), ("-4.0", 0.0)] {
+            assert_eq!(Config::parse(&format!("[pill]\nsong_width = {wish}\n")).pill.song_width, is);
+        }
     }
     #[test]
     fn liquid_glass_is_default_and_upgrades_pre_0_8_configs() {
@@ -1941,6 +2316,9 @@ mod tests {
     fn values_are_clamped() {
         let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
+        assert_eq!((c.look.max_fps, c.look.max_fps_saving, c.look.glass_saving), (0, 0, true));
+        let c = Config::parse("[look]\nmax_fps = 3\nmax_fps_saving = 60\nglass_saving = false\n");
+        assert_eq!((c.look.max_fps, c.look.max_fps_saving, c.look.glass_saving), (Look::FPS_MIN, 60, false));
         for (key, part, fallback) in [("shadows", (|l| l.shadows) as fn(&Look) -> f32, Look::default().shadows), ("corners", |l| l.corners, Look::default().corners)] {
             let of = |v: &str| part(&Config::parse(&format!("[look]\n{key} = {v}")).look);
             assert_eq!(["0", "35.4", "-3", "1000.0", "nan", "\"dark\""].map(of), [0.0, 35.0, 0.0, 100.0, fallback, fallback]);
@@ -1950,7 +2328,8 @@ mod tests {
     #[test]
     fn pill_dot_defaults_on_and_can_be_disabled() {
         assert!(!Config::default().home.pill_dot);
-        assert!(Config::default().switcher.by_click);
+        assert!(Config::default().switcher.by_click && Config::default().general.win_tab);
+        assert!(!Config::parse("[general]\nwin_tab = false\n").general.win_tab);
         let c = Config::parse("[home]\npill_dot = true\n[switcher]\nby_click = false\n");
         assert!(c.home.pill_dot && !c.switcher.by_click);
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);

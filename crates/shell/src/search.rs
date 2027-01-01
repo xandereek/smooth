@@ -256,7 +256,10 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         let exact_only = matches!(act, Act::EmptyRecycleBin | Act::RestartExplorer);
         let check = |w: &str| if exact_only { search::score_exact(q, w) } else { score(w) };
         let alias_score = aliases.split(", ").filter_map(|w| search::score_exact(q, w)).max();
-        if let Some(s) = check(name).max(alias_score) {
+        // "not" is the beginning of an app before it is the middle of "Do not disturb".
+        let begins = name.get(..q.len()).is_some_and(|n| n.eq_ignore_ascii_case(q));
+        let named = check(name).map(|s| if begins { s } else { s - 150 });
+        if let Some(s) = named.max(alias_score) {
             v.push(hit(name, sub, IconRef::Glyph(glyph), tr("Command"), act, s - 25));
         }
     }

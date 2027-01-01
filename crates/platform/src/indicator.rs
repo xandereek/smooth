@@ -7,7 +7,7 @@ use smooth_core::bubble::brightness;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -20,6 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const LAYER: u32 = 18;
 /// Windows may tell of the change a little after it opened the window.
 const DOUBT: u32 = 150;
+/// What opens this soon after another desktop was shown is about that.
+const DESKTOP: Duration = Duration::from_millis(700);
 /// Something is different: the brightness, the setting, or Explorer.
 const LOOK: u32 = WM_APP + 1;
 
@@ -134,15 +136,16 @@ pub fn volume_ends(yes: bool) {
     VOLUME_ENDS.store(yes, Relaxed);
 }
 
-fn about(h: HWND) -> bool {
+/// `now`: leave aside what has to wait for news of another desktop.
+fn about(h: HWND, now: bool) -> bool {
     let mut r = RECT::default();
     let k = unsafe {
         let _ = GetWindowRect(h, &mut r);
         GetDpiForWindow(h).max(96) as f32 / 96.0
     };
     let ago = |t: Option<Instant>| t.map(|t| t.elapsed());
-    let ends = matches!(LEVEL.load(Relaxed), 0 | 100) && !VOLUME_ENDS.load(Relaxed);
-    brightness(ago(*TOLD.lock().unwrap()), ago(TAKEN.get()), ends, ((r.right - r.left) as f32 / k, (r.bottom - r.top) as f32 / k))
+    let ends = !now && matches!(LEVEL.load(Relaxed), 0 | 100) && !VOLUME_ENDS.load(Relaxed);
+    brightness(ago(*TOLD.lock().unwrap()), ago(TAKEN.get()), ends, ((r.right - r.left) as f32 / k, (r.bottom - r.top) as f32 / k), crate::desks::moved())
 }
 /// The pill says it. Closed, the window opens anew with the next key, and that can be heard.
 fn take(h: Option<HWND>) {
@@ -165,7 +168,7 @@ unsafe extern "system" fn hook(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, chi
     // Also when it closes, for the next time.
     alpha(h, 0);
     if ev == EVENT_OBJECT_SHOW {
-        if about(h) {
+        if about(h, true) {
             take(Some(h));
         } else {
             TIMER.set(unsafe { SetTimer(None, TIMER.get(), DOUBT, None) });
@@ -197,7 +200,7 @@ fn look() {
         return restore();
     }
     let open = open();
-    if let Some(h) = open.iter().find(|h| about(**h)) {
+    if let Some(h) = open.iter().find(|h| about(**h, true)) {
         return take(Some(*h));
     }
     all().into_iter().filter(|h| !open.contains(h)).for_each(|h| alpha(h, 0));
@@ -216,8 +219,11 @@ fn run() {
                 let _ = unsafe { KillTimer(None, m.wParam.0) };
                 TIMER.set(0);
                 for h in open() {
-                    if VEIL.load(Relaxed) && about(h) {
+                    if VEIL.load(Relaxed) && about(h, false) {
                         take(Some(h));
+                    } else if VEIL.load(Relaxed) && crate::desks::moved().is_some_and(|t| t < DESKTOP) {
+                        // It says which desktop this is, and so do we.
+                        let _ = unsafe { ShowWindowAsync(h, SW_HIDE) };
                     } else {
                         alpha(h, 255);
                     }

@@ -3,7 +3,7 @@
 use crate::app::{file, App, Tick};
 use crate::icons::BIG;
 use crate::jobs::Copied;
-use crate::overlay::Slot;
+use crate::overlay::teller;
 use crate::state::*;
 use crate::surface::Place;
 use crate::take::{self, Load};
@@ -11,7 +11,6 @@ use crate::ui::Ui;
 use crate::views::{clips, topic};
 use crate::win;
 use smooth_compose::Bitmap;
-use smooth_core::config::Island;
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::rect;
@@ -142,7 +141,7 @@ impl App {
         }
         let name = std::path::Path::new(&d.path).file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.say(&name, &format!("{} · {}", tr("Downloaded"), crate::ui::bytes(d.bytes)));
-        if let Some(t) = &mut self.st.toast {
+        if let Some(t) = self.just_told() {
             t.to = To::File(d.path);
         }
     }
@@ -451,7 +450,7 @@ impl App {
         self.dirty |= topic::PILL;
         for screen in &mut self.screens {
             if screen.end_flight() {
-                screen.land(Island::Pill, self.motion);
+                screen.land(teller(&self.st), self.motion);
             }
         }
     }
@@ -468,7 +467,7 @@ impl App {
     pub fn shot_expires(&mut self) {
         let now = Instant::now();
         let Some(s) = self.st.shot.filter(|s| s.until <= now) else { return };
-        let looking = self.panel() == Some(&What::Shot) || self.taking.is_some() || matches!(self.hover, Some((_, Slot::Bar(Island::Pill), _)));
+        let looking = self.panel() == Some(&What::Shot) || self.taking.is_some() || self.hover.is_some_and(|h| h.1 == teller(&self.st));
         if looking {
             self.st.shot = Some(Shot { until: now + LINGER, ..s });
         } else {
@@ -485,9 +484,13 @@ impl App {
             self.thin_out();
         }
     }
-    /// Is this the Snipping Tool telling what the pill already shows?
+    /// Is this the Snipping Tool telling what we already show?
     pub fn told_by_shot(&self, aumid: &str) -> bool {
-        aumid.starts_with(SNIPPING) && self.shots.recent(Instant::now())
+        aumid.starts_with(SNIPPING) && (self.st.shot.is_some() || self.shots.recent(Instant::now()))
+    }
+    /// The same, if the screenshot is not here yet.
+    pub fn may_be_shot(&self, aumid: &str) -> bool {
+        aumid.starts_with(SNIPPING) && self.st.cfg.alerts.shots && self.st.cfg.feeds.clipboard && !self.game
     }
     pub fn draw_on(&mut self, path: String) {
         self.expect();

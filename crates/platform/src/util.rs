@@ -63,6 +63,16 @@ pub fn data_dir() -> PathBuf {
     base.join(smooth_core::APP)
 }
 
+/// This thread goes before the ordinary ones.
+pub fn hurry() {
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
+/// This program is no more important than others. The task scheduler starts it as one that is, so that the bar is there early.
+pub fn as_others() {
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) };
+}
+
 /// Windows' Screenshots folder (`FOLDERID_Screenshots`), falling back to `Pictures\Screenshots`.
 pub fn screenshots_dir() -> Option<PathBuf> {
     crate::apps::known_dir(&FOLDERID_Screenshots).or_else(|| crate::apps::known_dir(&FOLDERID_Pictures).map(|p| p.join("Screenshots")))
@@ -366,6 +376,15 @@ pub struct MonitorName {
     pub path: String,
     /// The one it gives itself. Empty when it does not, as with many built-in ones.
     pub label: String,
+    /// What it says it is, see `smooth_core::screens::identity`.
+    pub edid: String,
+}
+/// Windows keeps what a screen says about itself under the path of the device.
+fn edid(path: &str) -> String {
+    let mut parts = path.trim_start_matches(r"\\?\").split('#');
+    let (Some("DISPLAY"), Some(model), Some(place)) = (parts.next(), parts.next(), parts.next()) else { return String::new() };
+    let key = format!(r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{model}\{place}\Device Parameters");
+    reg_bytes(HKEY_LOCAL_MACHINE, &key, "EDID").map_or(String::new(), |b| smooth_core::screens::identity(&b))
 }
 /// By `Monitor::name`. Those that Windows says nothing about are missing.
 pub fn monitor_names() -> HashMap<String, MonitorName> {
@@ -399,7 +418,7 @@ pub fn monitor_names() -> HashMap<String, MonitorName> {
                 let path = text(&t.monitorDevicePath);
                 if !path.is_empty() {
                     // Of two that show the same picture the first speaks for both.
-                    out.entry(text(&s.viewGdiDeviceName)).or_insert(MonitorName { path, label: text(&t.monitorFriendlyDeviceName).trim().to_owned() });
+                    out.entry(text(&s.viewGdiDeviceName)).or_insert_with(|| MonitorName { edid: edid(&path), path, label: text(&t.monitorFriendlyDeviceName).trim().to_owned() });
                 }
             }
         }
@@ -416,6 +435,10 @@ pub fn cursor() -> (i32, i32) {
 /// Whether a key was pressed since this was last asked, whoever has the keyboard.
 pub fn pressed(k: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(k.0 as i32) != 0 }
+}
+/// Where the desktop begins: the left side of the leftmost screen and the upper one of the highest.
+pub fn desktop_corner() -> (i32, i32) {
+    unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) }
 }
 pub fn monitor_at(x: i32, y: i32) -> isize {
     unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST).0 as isize }
@@ -627,7 +650,7 @@ pub fn account_picture() -> Option<String> {
     ["Image192", "Image208", "Image240", "Image448", "Image96"].into_iter().filter_map(|n| reg_text(HKEY_LOCAL_MACHINE, &key, n)).find(|p| Path::new(p).is_file())
 }
 /// The number of the account, the way the registry writes it.
-fn own_sid() -> Option<String> {
+pub fn own_sid() -> Option<String> {
     use windows::Win32::Security::*;
     unsafe {
         let mut t = HANDLE::default();

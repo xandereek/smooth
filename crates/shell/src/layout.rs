@@ -3,8 +3,8 @@ use crate::state::{Pill, State, What};
 use crate::ui::Ctx;
 use crate::views::bar;
 use smooth_compose::painter::Shared;
-use smooth_core::config::{AtRest, Bar, Corner, Edge, Island, Zone};
-use smooth_core::layout::{fit_apps, grow, make_room, rows, Item, Placed, Seat};
+use smooth_core::config::{Bar, Corner, Edge, Island, ShortAt, Zone};
+use smooth_core::layout::{beside as beside_icons, fit_apps, gap_for, grow, make_room, rows, Item, Placed, Seat};
 use smooth_core::{rect, Rect};
 use std::cmp::Ordering;
 
@@ -36,21 +36,26 @@ pub fn mirrored(st: &State) -> bool {
 /// in `ctx.apps`. `grown`: an island that has turned into a panel of that size; the others make room for it. Beside an
 /// upright bar there is room enough without that.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
-    let bar = &st.cfg.bar;
+    let (bar, place_of) = (&st.cfg.bar, st.rows(ctx.monitor));
     let (edge, margin) = (bar.edge, bar.distance);
     let (width, grown) = (edge.turn((ctx.w, ctx.h)).0, grown.filter(|_| !edge.upright()));
     let order: Vec<_> = st.islands_on(ctx.monitor).collect();
     let at = |i: Island| order.iter().position(|o| *o == i).unwrap_or(0);
     let from_pill = |i: Island| at(i).abs_diff(at(Island::Pill));
+    // Keys that come into the pill push it open, as those beside it do.
+    let within = if edge.upright() || st.cfg.pill.keys_always { 0.0 } else { bar::keys_room(st, ctx.monitor) };
     let long = |ctx: Ctx, i: Island| match i {
         Island::Pill if edge.upright() => bar::pill_slot(st, sh),
+        // Nothing moves while a notification from there is in somebody's hand.
+        Island::Pill => (bar::size(st, sh, ctx, i).0 - within).max(st.kept(ctx.monitor).unwrap_or(0.0)),
         _ => edge.turn(bar::size(st, sh, ctx, i)).0,
     };
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { long(*ctx, *i) } }).collect();
     // Keep the user's position in the order even when all favourite apps are closed.
     items.retain(|i| i.kind != Island::Tray || i.w > 0.0);
     // A panel that grows out of the pill brings it back while it is open.
-    if (st.pill_away(ctx.monitor) && grown.is_none_or(|g| g.0 != Island::Pill)) || tells_beside(st, ctx.monitor) {
+    let (away, pulled) = (st.pill_away(ctx.monitor), st.kept(ctx.monitor).is_some());
+    if (away && !pulled && grown.is_none_or(|g| g.0 != Island::Pill)) || tells_beside(st, ctx.monitor) {
         items.retain(|i| i.kind != Island::Pill);
     }
     // The apps take what the others leave.
@@ -74,19 +79,24 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = long(*ctx, Island::Apps);
     }
-    let [left, middle, right] = Bar::ZONES.map(|z| items.iter().filter(|i| bar.zone(i.kind) == Some(z)).copied().collect::<Vec<_>>());
+    let [left, middle, right] = Bar::ZONES.map(|z| items.iter().filter(|i| place_of.zone(i.kind) == Some(z)).copied().collect::<Vec<_>>());
     let mut placed = rows([&left, &middle, &right], width, GAP, margin);
+    if let Some(icons) = st.icons_below.get(&ctx.monitor).filter(|v| !v.is_empty()) {
+        let taken: Vec<_> = icons.iter().map(|(a, b)| if mirrored(st) { (width - b, width - a) } else { (*a, *b) }).collect();
+        beside_icons(&mut placed, [left.len(), middle.len(), right.len()], &taken, width, GAP, margin);
+    }
     if let Some((i, s)) = grown {
-        if !edge.upright() && i == Island::Apps && bar.zone(i) == Some(Zone::Middle) && bar.zone(Island::Pill) != Some(Zone::Middle) {
+        // Start is in the middle of the screen, wherever the others have pushed the apps.
+        if i == Island::Apps && place_of.zone(i) == Some(Zone::Middle) {
             let last = (width - margin - s.0).max(margin);
             let x = ((width - s.0) / 2.0).round().clamp(margin, last);
             placed = make_room(&placed, Placed { kind: i, x, w: s.0 }, width, GAP, margin);
         } else {
             // A panel stays over its island. At an end of the bar it opens towards the middle, and next to the pill away from that.
-            let hold = match bar.zone(i) {
+            let hold = match place_of.zone(i) {
                 Some(Zone::Left) => 0.0,
                 Some(Zone::Right) => 1.0,
-                _ if bar.zone(Island::Pill) != Some(Zone::Middle) => 0.5,
+                _ if place_of.zone(Island::Pill) != Some(Zone::Middle) => 0.5,
                 _ => match at(i).cmp(&at(Island::Pill)) {
                     Ordering::Less => 1.0,
                     Ordering::Equal => 0.5,
@@ -96,7 +106,19 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
             placed = grow(&placed, i, s.0, hold, width, GAP, margin);
         }
     } else if media_keys_active(st, ctx.monitor) {
-        placed = place_media_keys(&placed, width, margin);
+        placed = place_media_keys(&placed, bar::media_keys_size(st).0, width, margin);
+    } else if within > 0.0 {
+        placed = beside_pill(&placed, within, width, margin).0;
+    }
+    // Meanwhile the pill has more room than it needs.
+    if let Some(p) = placed.iter_mut().find(|p| p.kind == Island::Pill && grown.is_none() && !edge.upright() && pulled) {
+        let spare = p.w - bar::size(st, sh, *ctx, Island::Pill).0;
+        p.x += match place_of.zone(Island::Pill) {
+            Some(Zone::Left) => 0.0,
+            Some(Zone::Right) => spare,
+            _ => (spare / 2.0).round(),
+        };
+        p.w -= spare;
     }
     let place = |p: Placed<Island>| {
         let rest = if p.kind == Island::Pill { bar::PILL_H } else { bar::H };
@@ -108,7 +130,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         // Panels grow away from the edge.
         (p.kind, edge.place((ctx.w, ctx.h), Seat { at: p.x, len: p.w, off: margin + (bar::PILL_H - rest) / 2.0, deep }))
     };
-    let mut out: Vec<_> = placed.into_iter().map(place).collect();
+    let mut out: Vec<_> = placed.into_iter().filter(|p| !(away && pulled && grown.is_none() && p.kind == Island::Pill)).map(place).collect();
     if edge.upright() && !st.pill_away(ctx.monitor) {
         lay_pill(st, sh, *ctx, &mut out);
     }
@@ -118,17 +140,25 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     }
     out
 }
-/// Whether the floating media-controls pill should reserve room beside the music pill on `monitor`.
-fn media_keys_active(st: &State, monitor: isize) -> bool {
-    !st.cfg.bar.edge.upright() && st.cfg.pill.keys && st.cfg.pill.keys_pill && st.keys.is_some_and(|k| k.monitor == monitor) && st.pill(monitor) == Pill::Media
+/// Whether the floating media-controls pill has its place beside the music pill on `monitor`.
+pub fn media_keys_active(st: &State, monitor: isize) -> bool {
+    let c = &st.cfg.pill;
+    !st.cfg.bar.edge.upright() && c.keys && c.keys_pill && (c.keys_always || st.keys.is_some_and(|k| k.monitor == monitor)) && st.pill(monitor) == Pill::Media && st.kept(monitor).is_none()
 }
 /// Shift only the neighboring islands that would touch the floating media-controls pill, keeping the music pill in place.
-fn place_media_keys(placed: &[Placed<Island>], width: f32, margin: f32) -> Vec<Placed<Island>> {
+fn place_media_keys(placed: &[Placed<Island>], keys: f32, width: f32, margin: f32) -> Vec<Placed<Island>> {
+    let (mut shifted, pill) = beside_pill(placed, GAP + keys, width, margin);
+    if let (Some(p), Some(pill)) = (shifted.iter_mut().find(|p| p.kind == Island::Pill), pill) {
+        *p = pill;
+    }
+    shifted
+}
+/// The row with `extra` more room at one end of the pill, where there is some, and the pill as it was.
+fn beside_pill(placed: &[Placed<Island>], extra: f32, width: f32, margin: f32) -> (Vec<Placed<Island>>, Option<Placed<Island>>) {
     let Some(at) = placed.iter().position(|p| p.kind == Island::Pill) else {
-        return placed.to_vec();
+        return (placed.to_vec(), None);
     };
     let pill = placed[at];
-    let extra = GAP + bar::MEDIA_KEYS_SIZE.0;
     let right_tail: f32 = placed[at + 1..].iter().map(|q| GAP + q.w).sum();
     let left_head: f32 = placed[..at].iter().map(|q| q.w + GAP).sum();
     let fits_right = pill.x + pill.w + extra + right_tail <= width - margin;
@@ -146,16 +176,12 @@ fn place_media_keys(placed: &[Placed<Island>], width: f32, margin: f32) -> Vec<P
         let x = (pill.x - extra).max(margin);
         Placed { kind: Island::Pill, x, w: (pill.x + pill.w - x).max(pill.w) }
     };
-    let mut shifted = make_room(placed, span, width, GAP, margin);
-    if let Some(p) = shifted.iter_mut().find(|p| p.kind == Island::Pill) {
-        *p = pill;
-    }
-    shifted
+    (make_room(placed, span, width, GAP, margin), Some(pill))
 }
 /// Where the hover media-controls pill opens beside the music pill, matching the side cleared in `places`.
 pub fn media_keys_rect(st: &State, ctx: Ctx, places: &[(Island, Rect)]) -> Option<Rect> {
     let pill = places.iter().find(|(i, _)| *i == Island::Pill)?.1;
-    let (w, h) = bar::MEDIA_KEYS_SIZE;
+    let (w, h) = bar::media_keys_size(st);
     let margin = st.cfg.bar.distance;
     let y = (pill.cy() - h / 2.0).clamp(0.0, (ctx.h - h).max(0.0)).round();
     let right = rect((pill.right() + GAP).round(), y, w, h);
@@ -176,9 +202,48 @@ pub fn media_keys_rect(st: &State, ctx: Ctx, places: &[(Island, Rect)]) -> Optio
         Some(second)
     }
 }
+/// Where something new of that size goes without anybody making room for it: into the gap of the bar that is closest to the end where
+/// Windows tells its news, or right above the bar there. With `alerts.above` always there. `places`: what lies on the bar. `was`: where it is now. `away`: the bar is
+/// hidden, and that end is free.
+pub fn news(st: &State, ctx: Ctx, size: (f32, f32), places: &[(Island, Rect)], was: Option<Rect>, away: bool) -> Rect {
+    let (edge, screen, margin, last) = (st.cfg.bar.edge, (ctx.w, ctx.h), st.cfg.bar.distance, !mirrored(st));
+    let ((len, deep), width) = (edge.turn(size), edge.turn(screen).0);
+    // It gets longer and shorter at its other end.
+    let was = was.map(|r| edge.seat(screen, r)).map(|s| if last { s.end() - len } else { s.at });
+    let icons = st.icons_below.get(&ctx.monitor).into_iter().flatten().copied();
+    let room = |off: f32| {
+        let row = places.iter().map(|p| edge.seat(screen, p.1)).filter(|s| s.far() > off).map(|s| (s.at, s.end()));
+        let at = gap_for(len, &row.chain(icons.clone()).collect::<Vec<_>>(), was, last, width, GAP, margin)?;
+        Some(Seat { at: at.round(), len, off, deep })
+    };
+    if away || st.cfg.alerts.above {
+        return end(st, ctx, size, away);
+    }
+    room(margin).or_else(|| room(strip(st) + MARGIN)).map_or_else(|| end(st, ctx, size, away), |s| edge.place(screen, s))
+}
+/// Right above the bar at the end where Windows shows its own news, or on the edge itself while the bar is `away`.
+fn end(st: &State, ctx: Ctx, size: (f32, f32), away: bool) -> Rect {
+    let (edge, screen, margin) = (st.cfg.bar.edge, (ctx.w, ctx.h), st.cfg.bar.distance.max(MARGIN));
+    let ((len, deep), width) = (edge.turn(size), edge.turn(screen).0);
+    let at = if mirrored(st) { margin } else { (width - margin - len).max(margin) };
+    edge.place(screen, Seat { at, len, off: if away { margin } else { strip(st) + MARGIN }, deep })
+}
+/// The same, but further into the screen than those that are there already.
+pub fn past(ctx: Ctx, r: Rect, there: &[Rect]) -> Rect {
+    let by: f32 = there.iter().map(|c| c.h + GAP).sum();
+    r.offset(0.0, if r.cy() < ctx.h / 2.0 { by } else { -by })
+}
+/// Where a short message has glass of its own: above the middle of the lower edge, where that of Windows is, and always at the same
+/// height. Or in the corner where notifications are, next to those that may be there.
+pub fn short(st: &State, ctx: Ctx, (w, h): (f32, f32), there: &[Rect], away: bool) -> Rect {
+    if st.cfg.alerts.short == ShortAt::News {
+        return past(ctx, corner(st, ctx, st.cfg.alerts.corner(), (w, h), away), there);
+    }
+    rect(((ctx.w - w) / 2.0).round(), ctx.h - strip(st) - MARGIN - h, w, h)
+}
 /// Whether the pill tells something next to an upright bar that has no place for it at rest.
 fn tells_beside(st: &State, monitor: isize) -> bool {
-    st.cfg.pill.at_rest == AtRest::Nothing && st.pill_rest() == Pill::Idle && st.pill_lies(monitor)
+    st.pill_comes(monitor) && st.rest_on(monitor) == Pill::Idle && st.pill_lies(monitor)
 }
 /// The pill of an upright bar reaches over the windows as far as it needs to, around its place in the column. So nothing
 /// that it tells moves the others.
@@ -232,7 +297,7 @@ pub fn no_room(st: &State, sh: &Shared, mut ctx: Ctx) -> Vec<Island> {
 pub fn alone(st: &State, ctx: Ctx, len: f32) -> f32 {
     let whole = st.cfg.bar.edge.turn((ctx.w, ctx.h)).0;
     let far = (whole - st.cfg.bar.distance - len).floor();
-    match st.cfg.bar.zone(Island::Pill) {
+    match st.rows(ctx.monitor).zone(Island::Pill) {
         Some(Zone::Left) => {
             if mirrored(st) {
                 far
@@ -252,7 +317,7 @@ pub fn alone(st: &State, ctx: Ctx, len: f32) -> f32 {
 }
 /// Keep an open panel where it is although its row has become wider or narrower.
 pub fn hold(st: &State, ctx: Ctx, places: &mut Vec<(Island, Rect)>, i: Island, x: f32) {
-    let zone = |k: Island| st.cfg.bar.zone(k);
+    let zone = |k: Island| st.rows(ctx.monitor).zone(k);
     // From where the row begins, and back again.
     let from = |x: f32, w: f32| if mirrored(st) { ctx.w - x - w } else { x };
     let Some(dx) = places.iter().find(|p| p.0 == i).map(|p| from(x, p.1.w) - from(p.1.x, p.1.w)).filter(|dx| *dx != 0.0) else { return };
@@ -274,6 +339,16 @@ pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
     let deep = deep.min((height - inset - MARGIN).max(1.0));
     let at = (edge.turn(from.center_point()).0 - len / 2.0).clamp(MARGIN, (width - len - MARGIN).max(MARGIN));
     edge.place((ctx.w, ctx.h), Seat { at, len, off: inset, deep })
+}
+
+/// A drop inside an island, below the middle of what it is going to become.
+pub fn drop_in(edge: Edge, island: Rect, panel: Rect) -> Rect {
+    let ((at, _), (len, deep)) = (edge.turn((island.x, island.y)), edge.turn((island.w, island.h)));
+    let d = len.min(deep) * 0.8;
+    // Not in its round ends.
+    let middle = edge.turn(panel.center_point()).0.max(at + deep / 2.0).min((at + len - deep / 2.0).max(at + len / 2.0));
+    let (x, y) = edge.turn((middle, edge.turn(island.center_point()).1));
+    rect(x - d / 2.0, y - d / 2.0, d, d)
 }
 
 /// A panel of size `s` that floats next to `from`, away from the edge.
@@ -316,11 +391,14 @@ pub fn follow_island(edge: Edge, at: (f32, f32), was: Rect, is: Rect) -> (f32, f
     let ((x, y), (was, is), (len, _)) = (edge.turn(at), (edge.turn((was.x, was.y)).0, edge.turn((is.x, is.y)).0), edge.turn((is.w, is.h)));
     edge.turn((is + (x - was).clamp(0.0, len), y))
 }
-/// A corner of the screen, clear of the bar.
-pub fn corner(st: &State, ctx: Ctx, c: Corner, s: (f32, f32)) -> Rect {
+/// A corner of the screen, clear of the bar unless that is `away`.
+pub fn corner(st: &State, ctx: Ctx, c: Corner, s: (f32, f32), away: bool) -> Rect {
+    if c == Corner::Bar {
+        return end(st, ctx, s, away);
+    }
     let left = matches!(c, Corner::TopLeft | Corner::BottomLeft);
     let top = matches!(c, Corner::TopLeft | Corner::TopRight);
-    let far = |edge: Edge| if st.cfg.bar.edge == edge { strip(st) + MARGIN } else { MARGIN };
+    let far = |edge: Edge| if st.cfg.bar.edge == edge && !away { strip(st) + MARGIN } else { MARGIN };
     let x = if left { far(Edge::Left) } else { ctx.w - s.0 - far(Edge::Right) };
     rect(x, if top { far(Edge::Top) } else { ctx.h - s.1 - far(Edge::Bottom) }, s.0, s.1)
 }
@@ -383,7 +461,7 @@ mod tests {
         assert!(!shown(&st, None));
         assert!(!shown(&st, Some((Island::Status, (384.0, 500.0)))));
         assert!(shown(&st, Some((Island::Pill, (456.0, 700.0)))));
-        st.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        (st.volume_until, st.cfg.alerts.short) = (Some(std::time::Instant::now() + std::time::Duration::from_secs(60)), ShortAt::Pill);
         assert!(shown(&st, None));
     }
     #[test]
@@ -428,7 +506,7 @@ mod tests {
         for edge in Edge::ALL.iter().copied() {
             st.cfg.bar.edge = edge;
             for c in [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight] {
-                let r = corner(&st, ctx, c, (360.0, 90.0));
+                let r = corner(&st, ctx, c, (360.0, 90.0), false);
                 assert!(on_screen(ctx, r) && edge.seat((ctx.w, ctx.h), r).off >= strip(&st) + MARGIN, "{edge:?} {c:?} {r:?}");
             }
         }
@@ -493,6 +571,41 @@ mod tests {
                     assert!(r.x >= 0.0 && r.right() <= w && r.y >= 0.0 && r.bottom() <= h, "{i:?} {r:?} on {w}x{h}");
                 }
             }
+        }
+    }
+    #[test]
+    fn neighbours_stay_while_a_notification_is_pulled_out_of_the_pill() {
+        use crate::state::{To, Toast};
+        let sh = shared();
+        for zone in [Zone::Left, Zone::Middle, Zone::Right] {
+            let (mut ctx, mut st) = screen(1920.0, 1080.0);
+            st.cfg.bar.put(Island::Pill, Some(zone));
+            st.cfg.alerts.in_gap = false;
+            let rest = islands(&st, &sh, &mut ctx, None);
+            let note = smooth_platform::notify::Note {
+                id: 1,
+                app: "Chat".into(),
+                aumid: String::new(),
+                title: "A title that is rather long".into(),
+                body: "And more".into(),
+                at: 0,
+                face: None,
+                click: None,
+                source: None,
+                tray: None,
+                asks: false,
+            };
+            st.toast = Some(Toast { note, until: std::time::Instant::now() + std::time::Duration::from_secs(60), to: To::Sender });
+            let told = islands(&st, &sh, &mut ctx, None);
+            let pill = |all: &[(Island, Rect)]| all.iter().find(|p| p.0 == Island::Pill).unwrap().1;
+            st.pulled = Some((ctx.monitor, pill(&told).w));
+            let pulled = islands(&st, &sh, &mut ctx, None);
+            assert!(pulled.iter().zip(&told).all(|(a, b)| a.0 == Island::Pill || a == b), "{zone:?}");
+            let (was, now, small) = (pill(&told), pill(&pulled), pill(&rest));
+            assert!(now.x >= was.x && now.right() <= was.right() && (now.w, now.h) == (small.w, small.h), "{zone:?}: {now:?} in {was:?}");
+            // Whatever became of that one, the next has nothing to do with it.
+            st.toast = None;
+            assert_eq!(islands(&st, &sh, &mut ctx, None), rest);
         }
     }
     #[test]
@@ -646,6 +759,7 @@ mod tests {
             st.now = smooth_core::date::Date::new(2026, 6, 15).at(14 * 60);
             (st.cfg.bar.left, st.cfg.bar.right) = (vec![], vec![]);
             st.cfg.bar.order = vec![Island::Apps, Island::Pill, i, Island::Status];
+            st.tasks = (0..4).map(|n| smooth_core::tasks::Task { id: n.to_string(), pinned: true, ..Default::default() }).collect();
             let row = islands(&st, &sh, &mut ctx, None);
             // Just too narrow for the button at rest.
             let margin = st.cfg.bar.distance;
@@ -740,7 +854,7 @@ mod tests {
                     let (mut ctx, mut st) = screen(w, h);
                     spread(&mut st);
                     st.cfg.bar.put(Island::Pill, Some(place));
-                    st.cfg.bar.edge = edge;
+                    (st.cfg.bar.edge, st.cfg.alerts.short) = (edge, ShortAt::Pill);
                     let rest = islands(&st, &sh, &mut ctx, None);
                     st.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
                     let told = islands(&st, &sh, &mut ctx, None);
@@ -763,7 +877,7 @@ mod tests {
         let sh = shared();
         for edge in [Edge::Left, Edge::Right] {
             let (mut ctx, mut st) = screen(1920.0, 1080.0);
-            (st.cfg.bar.edge, st.cfg.pill.at_rest) = (edge, AtRest::Nothing);
+            (st.cfg.bar.edge, st.cfg.pill.at_rest, st.cfg.alerts.short) = (edge, smooth_core::config::AtRest::Nothing, ShortAt::Pill);
             let rest = islands(&st, &sh, &mut ctx, None);
             assert!(rest.iter().all(|i| i.0 != Island::Pill));
             st.volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
@@ -806,6 +920,66 @@ mod tests {
             assert_eq!(follow_island(Edge::Bottom, (new.x + 24.0, 1400.0), new, new), (new.x + 24.0, 1400.0));
             let (old, new) = (rect(8.0, 100.0, 40.0, 90.0), rect(8.0, 300.0, 40.0, 90.0));
             assert_eq!(follow_island(Edge::Left, (20.0, 130.0), old, new), (20.0, 330.0), "up and down on an upright bar");
+        }
+    }
+    #[test]
+    fn what_is_new_lies_on_nobody_and_moves_nobody() {
+        let sh = shared();
+        let size = (380.0, 62.0);
+        for (w, h) in [(2560.0, 1440.0), (1920.0, 1080.0), (1366.0, 768.0), (1080.0, 1920.0)] {
+            for (edge, rtl) in Edge::ALL.iter().flat_map(|e| [(*e, false), (*e, true)]) {
+                let (mut ctx, mut st) = screen(w, h);
+                spread(&mut st);
+                (st.cfg.bar.edge, st.rtl) = (edge, rtl);
+                // By default right above the bar at its end, whatever lies on it, and on the edge itself without a bar.
+                let row = islands(&st, &sh, &mut ctx, None);
+                for away in [false, true] {
+                    let r = news(&st, ctx, size, &row, None, away);
+                    let s = edge.seat((w, h), r);
+                    assert!(r == corner(&st, ctx, Corner::Bar, size, away) && on_screen(ctx, r), "{edge:?}: {r:?} on {w}x{h}");
+                    assert!(s.off == if away { MARGIN } else { strip(&st) + MARGIN }, "{edge:?}: {s:?}");
+                    assert!(if mirrored(&st) { s.at == MARGIN } else { s.end() == edge.turn((w, h)).0 - MARGIN }, "{edge:?}: {s:?}");
+                }
+                st.cfg.alerts.above = false;
+                for grown in [None, Some((Island::Status, (384.0, 500.0))), Some((Island::Pill, (456.0, 500.0)))] {
+                    let row = islands(&st, &sh, &mut ctx, grown);
+                    let r = news(&st, ctx, size, &row, None, false);
+                    assert!((r.w, r.h) == size && on_screen(ctx, r), "{edge:?}: {r:?} on {w}x{h}");
+                    assert!(row.iter().all(|i| apart(i.1, r)), "{edge:?} {grown:?}: {r:?} on {row:?}");
+                    // It stays there, and with nobody at that end it goes on to the very end.
+                    assert_eq!(news(&st, ctx, size, &row, Some(r), false), r);
+                    let end = edge.seat((w, h), news(&st, ctx, size, &[], None, true));
+                    let at_last = end.end() == edge.turn((w, h)).0 - MARGIN;
+                    assert!(end.off == MARGIN && if mirrored(&st) { end.at == MARGIN } else { at_last }, "{edge:?}: {end:?}");
+                }
+            }
+        }
+        // On a large screen there is a gap, on one that is full it lies above the bar until that has gone.
+        let (mut ctx, mut st) = screen(2560.0, 1440.0);
+        spread(&mut st);
+        st.cfg.alerts.above = false;
+        let row = islands(&st, &sh, &mut ctx, None);
+        assert_eq!(news(&st, ctx, size, &row, None, false).bottom(), 1440.0 - MARGIN);
+        // While the bar is hidden nobody keeps the place of the clock free.
+        assert_eq!(news(&st, ctx, size, &row, None, true), rect(2172.0, 1370.0, 380.0, 62.0));
+        let full = [(Island::Apps, rect(8.0, 1390.0, 2544.0, 42.0))];
+        let at = |away| news(&st, ctx, size, &full, None, away);
+        assert_eq!((at(false), at(true)), (rect(2172.0, 1440.0 - strip(&st) - MARGIN - 62.0, 380.0, 62.0), rect(2172.0, 1370.0, 380.0, 62.0)));
+    }
+    #[test]
+    fn a_short_message_is_above_the_middle_or_next_to_the_card() {
+        let (ctx, mut st) = screen(1920.0, 1080.0);
+        for edge in Edge::ALL.iter().copied() {
+            st.cfg.bar.edge = edge;
+            assert_eq!(short(&st, ctx, (300.0, 54.0), &[], false), rect(810.0, 1080.0 - strip(&st) - MARGIN - 54.0, 300.0, 54.0), "{edge:?}");
+        }
+        st.cfg.alerts.short = ShortAt::News;
+        for c in [Corner::Bar, Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight] {
+            st.cfg.alerts.card = c;
+            let card = corner(&st, ctx, c, (360.0, 90.0), false);
+            assert_eq!(short(&st, ctx, (300.0, 54.0), &[], false), corner(&st, ctx, c, (300.0, 54.0), false));
+            let r = short(&st, ctx, (300.0, 54.0), &[card], false);
+            assert!(on_screen(ctx, r) && apart(r, card), "{c:?}: {r:?} {card:?}");
         }
     }
     #[test]
@@ -860,7 +1034,7 @@ mod tests {
 
         let rest = islands(&st, &sh, &mut ctx, None);
         let at = |v: &[(Island, Rect)], i: Island| v.iter().find(|(k, _)| *k == i).unwrap().1;
-        st.keys = Some(crate::state::Keys { monitor: 0, width: at(&rest, Island::Pill).w, hold: false });
+        st.keys = Some(crate::state::Keys { monitor: 0, hold: false });
         let open = islands(&st, &sh, &mut ctx, None);
         let keys = media_keys_rect(&st, ctx, &open).unwrap();
 
@@ -873,12 +1047,29 @@ mod tests {
         (st.cfg.bar.left, st.cfg.bar.order, st.cfg.bar.right) = (vec![Island::Apps], vec![], vec![Island::Pill, Island::Status]);
         st.keys = None;
         let right_rest = islands(&st, &sh, &mut ctx, None);
-        st.keys = Some(crate::state::Keys { monitor: 0, width: at(&right_rest, Island::Pill).w, hold: false });
+        st.keys = Some(crate::state::Keys { monitor: 0, hold: false });
         let right_open = islands(&st, &sh, &mut ctx, None);
         let flipped = media_keys_rect(&st, ctx, &right_open).unwrap();
         assert_eq!(at(&right_open, Island::Pill), at(&right_rest, Island::Pill));
         assert_eq!(at(&right_open, Island::Status), at(&right_rest, Island::Status));
         assert_eq!(flipped.right(), (at(&right_open, Island::Pill).x - GAP).round());
         assert_eq!(at(&right_open, Island::Apps), at(&right_rest, Island::Apps), "distant neighbor does not move");
+
+        // In the pill they push it open at the same end, and nothing of the song gives way.
+        st.cfg.pill.keys_pill = false;
+        let within = islands(&st, &sh, &mut ctx, None);
+        let more = bar::keys_room(&st, 0);
+        assert!(more > 0.0 && !media_keys_active(&st, 0));
+        assert_eq!(at(&within, Island::Pill).w, at(&right_rest, Island::Pill).w + more);
+        assert_eq!(at(&within, Island::Status), at(&right_rest, Island::Status));
+        (st.cfg.bar.left, st.cfg.bar.order, st.cfg.bar.right) = (vec![], vec![Island::Status, Island::Pill, Island::Apps], vec![]);
+        let within = islands(&st, &sh, &mut ctx, None);
+        assert_eq!((at(&within, Island::Pill).x, at(&within, Island::Status)), (at(&rest, Island::Pill).x, at(&rest, Island::Status)));
+        assert!(at(&within, Island::Apps).x >= at(&within, Island::Pill).right() + GAP);
+        // Those that are always there belong to its width, and pointing at it moves nothing.
+        st.cfg.pill.keys_always = true;
+        let pointed = islands(&st, &sh, &mut ctx, None);
+        st.keys = None;
+        assert_eq!(pointed, islands(&st, &sh, &mut ctx, None));
     }
 }

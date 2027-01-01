@@ -9,7 +9,7 @@ use smooth_compose::{Bitmap, Gfx, Painter};
 use smooth_core::agents::{Agent, Maker, Phase};
 use smooth_core::bluetooth::DeviceKind;
 use smooth_core::color::{rgb, Color, Contrast};
-use smooth_core::config::{Agents, AppsAs, AtRest, Backing, Config, Edge, Engine, Island, Layout, Several, Showing, StartButton, StartSize};
+use smooth_core::config::{Agents, AppsAs, AtRest, Backing, Config, Edge, Engine, Glass, Island, Layout, Several, ShortAt, Showing, StartButton, StartSize};
 use smooth_core::date::{minutes, Date};
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Day, Hour, Sky, Town, Weather};
@@ -99,12 +99,7 @@ pub fn run(args: &[String]) -> Result<()> {
             eprintln!("unknown view: {name}");
             std::process::exit(2);
         };
-        let open = val("open").and_then(|name| pick(&mut st, name)).and_then(|v| v.into_iter().next()).filter(|w| !matches!(w, What::Island(_)));
-        // The pill is as wide as before somebody pointed at it.
-        if let Some(k) = st.keys.take() {
-            let ctx = Ctx { apps: 0, monitor: k.monitor, w: 1920.0, h: 1080.0 };
-            st.keys = Some(Keys { width: views::bar::pill_width(&st, &gfx.shared, ctx), ..k });
-        }
+        let open = val("open").and_then(|name| pick(&mut st, name)).and_then(|v| v.into_iter().next()).filter(|w| !matches!(w, What::Island(_) | What::News));
         let out = args.get(1).cloned().unwrap_or("out.png".into());
         // The first pass finds out which pictures are needed.
         for _ in 0..2 {
@@ -311,7 +306,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             match name {
                 "shot" => What::Shot,
                 "pill-shot" => {
-                    (st.track, st.code) = (None, None);
+                    (st.track, st.code, st.cfg.alerts.in_gap) = (None, None, false);
                     What::Island(Island::Pill)
                 }
                 _ => What::Clips,
@@ -324,7 +319,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "about" => {
             st.update = new_version(true);
-            What::Settings(Page::About)
+            What::Settings(Page::General)
         }
         "newer" => {
             st.update = new_version(true);
@@ -334,12 +329,17 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.pointed = st.switch.get(st.selected).copied();
             What::Switcher
         }
+        "overview" => {
+            st.stays = true;
+            What::Switcher
+        }
         "windows" => What::Windows("Notes".into()),
-        "media-preview" | "media-paused" => {
+        "media-preview" | "media-paused" | "media-open" => {
             let id = "MSEdge";
-            st.players.push(os::media::Player { key: 1, app: id.into(), playing: name == "media-preview", can_play_pause: true, can_prev: true, can_next: true });
+            st.players.push(os::media::Player { key: 1, app: id.into(), playing: name != "media-paused", can_play_pause: true, can_prev: true, can_next: true });
             st.owner.insert(401, id.into());
-            st.wins.push(os::wins::Win { hwnd: 401, title: "Northern Lights – The Quiet Hours".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: true, monitor: 1 });
+            st.wins.push(os::wins::Win { hwnd: 401, title: "Northern Lights – The Quiet Hours".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: name != "media-open", monitor: 1 });
+            st.pointed = Some(401);
             What::Windows(id.into())
         }
         "carried" => What::Carried(61),
@@ -474,6 +474,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "menu-language" => What::Menu(Menu::Language),
         "menu-calendar" => What::Menu(Menu::Calendar),
         "menu-calendars" => What::Menu(Menu::SecondCalendar),
+        "menu-glow" => What::Menu(Menu::Glow),
         "menu-fonts" => What::Menu(Menu::Fonts),
         "menu-screens" => What::Menu(Menu::Screens),
         "menu-power" => What::Menu(Menu::Power),
@@ -488,7 +489,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         "menu-desktops" => What::Menu(Menu::Desktops),
         "menu-program" => What::Menu(Menu::Program(st.top.get(1)?.clone())),
         "menu-end" => What::Menu(Menu::End(st.top.get(1)?.clone())),
-        "menu-reset" => What::Menu(Menu::Reset(Page::Look)),
+        "menu-reset" => What::Menu(Menu::Reset(Some(Page::Look))),
         "menu-uninstall" => What::Menu(Menu::Uninstall("Notes".into())),
         "note-over" => {
             st.toast = Some(over(st));
@@ -511,18 +512,35 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 st.players = vec![player(1, "MSEdge"), player(2, "Spotify.exe")];
                 st.cfg.pill.quiet = vec!["MSEdge".into()];
                 st.drafts.insert(Field::Words, TextBox::new("Back at two"));
-                st.drafts.insert(Field::Find, TextBox::new(tr("Pill")));
-                What::Settings(Page::Islands)
+                What::Settings(Page::Pill)
             }
             Some(("settings", p)) => {
+                // `settings-bar-more`: with all it has.
+                let all = p.strip_suffix("-more");
+                st.more = all.and_then(page).into_iter().collect();
+                let p = all.unwrap_or(p);
                 // `settings-bar-screen`: for one screen alone.
                 let one = p.strip_suffix("-screen");
                 st.only = one.map(|_| st.displays[1].key.clone());
                 What::Settings(page(one.unwrap_or(p))?)
             }
             Some(("widget", i)) => What::Widget(island(i)?),
+            Some(("menu", i)) => What::Menu(Menu::Island(island(i.strip_prefix("island-")?)?)),
             Some(("island", i)) => What::Island(island(i)?),
+            // The same on an island of its own, `open=news-toast` beside the whole bar.
+            Some(("news", mode)) => {
+                pick(st, &format!("pill-{mode}"))?;
+                (st.cfg.alerts.in_gap, st.cfg.alerts.above, st.cfg.alerts.short) = (true, false, ShortAt::News);
+                What::News
+            }
+            // And away from the bar.
+            Some(("short", mode)) => {
+                pick(st, &format!("pill-{mode}"))?;
+                st.cfg.alerts.short = ShortAt::Bottom;
+                What::Short
+            }
             Some(("pill", mode)) => {
+                (st.cfg.alerts.in_gap, st.cfg.alerts.short) = (false, ShortAt::Pill);
                 if !mode.starts_with("music") {
                     st.track = None;
                 }
@@ -549,10 +567,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     "code" => {}
                     "music-line" => st.cfg.pill.progress = true,
                     "music-lyrics" => sing(st),
-                    "music-keys" => st.keys = Some(Keys { monitor: 1, width: 0.0, hold: false }),
+                    "music-keys" => st.keys = Some(Keys { monitor: 1, hold: false }),
                     "music-long" => {
                         st.track.as_mut()?.title = "Northern Lights over the Old Harbour".into();
-                        st.keys = Some(Keys { monitor: 1, width: 0.0, hold: false });
+                        st.keys = Some(Keys { monitor: 1, hold: false });
                     }
                     "music-short" => {
                         st.events.clear();
@@ -560,9 +578,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                         st.agents = None;
                         let t = st.track.as_mut()?;
                         (t.title, t.artist, t.playing, t.can_prev) = ("Lights".into(), "Quiet".into(), false, false);
-                        st.keys = Some(Keys { monitor: 1, width: 0.0, hold: true });
+                        st.keys = Some(Keys { monitor: 1, hold: true });
                     }
                     "volume" => st.volume_until = Some(soon),
+                    "held" => (st.volume_until, st.hot) = (Some(soon), Some(Slide::Volume)),
                     "louder" => (st.volume_until, st.louder) = (Some(soon), st.tasks.iter().find(|t| !t.windows.is_empty()).map(|t| (t.id.clone(), 0.4))),
                     "keyboard" => st.keyboard_until = Some(soon),
                     "caps" => st.hint = Some(Hint { glyph: g::KEYBOARD, what: "Caps Lock".into(), how: tr("On"), until: soon }),
@@ -616,6 +635,11 @@ fn many(st: &mut State) {
         Plan { balance: Money::new(12.4, "USD"), ..plan("OpenRouter", "OpenRouter", vec![]) },
     ];
     st.cfg.ai.accounts = st.accounts.iter().map(|p| (p.id.clone(), Showing::Bar)).collect();
+    let card = |id, name: &str, at| os::stats::Gpu { id, name: name.into(), used: 300 << 20, total: 16 << 30, at, ..Default::default() };
+    st.stats.gpus.truncate(1);
+    st.stats.gpus.extend([card(2, "Example UHD Graphics", smooth_core::gpu::At::Rest), card(3, "Example Graphics 5000 Laptop", smooth_core::gpu::At::Off)]);
+    let part = |exe: &str, gpu| os::stats::Process { exe: exe.into(), gpu, cpu: gpu, memory: 200 << 20, ..Default::default() };
+    st.top.splice(1..3, [part("dwm", 0.15), part("csrss", 0.002)]);
 }
 /// Nothing is going on.
 fn quiet(st: &mut State) {
@@ -786,20 +810,64 @@ fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
         let g = i as f32 * 1.6;
         p.fill(rect(r.x - g, r.y - g + 5.0, r.w + 2.0 * g, r.h + 2.0 * g), radius + g, Color::BLACK.alpha(shadow));
     }
-    p.fill_gradient(r, radius, &[(0.0, st.pal.tint.0), (1.0, st.pal.tint.1)], false);
-    p.stroke(r, radius, if st.pal.edge.is_some() { 2.0 } else { 1.0 }, st.pal.rim.0);
+    let (page, frost) = (p.area(), st.frost.get(&1).filter(|_| st.pal.edge.is_none() && st.cfg.look.glass == Glass::Liquid));
+    let mut part = 1.0;
+    if let Some(b) = frost {
+        p.image_through(b, page, r, radius, 1.0);
+        part = if st.pal.dark { 0.45 } else { 0.48 };
+    }
+    let tint = [st.pal.tint.0, st.pal.tint.1].map(|c| c.alpha(c.a * part));
+    p.fill_gradient(r, radius, &[(0.0, tint[0]), (1.0, tint[1])], false);
+    if frost.is_some() {
+        p.rim(r, radius, Color::WHITE.alpha(if st.pal.dark { 0.12 } else { 0.4 }));
+    } else {
+        p.stroke(r, radius, if st.pal.edge.is_some() { 2.0 } else { 1.0 }, st.pal.rim.0);
+    }
+}
+/// What the shader makes of the picture behind a large panel (`liquid.hlsl`): blurred, more vivid, and never so bright, or so
+/// dark, that the text on it gets lost.
+fn liquid(p: &Pixels, dark: bool) -> Pixels {
+    let mut p = p.shrink(240, 150);
+    p.blur(3);
+    for px in p.bgra.as_chunks_mut::<4>().0 {
+        let c = [px[0], px[1], px[2]].map(|v| v as f32 / 255.0);
+        let of = |c: [f32; 3]| c[0] * 0.0722 + c[1] * 0.7152 + c[2] * 0.2126;
+        let (lum, sat, more) = if dark { (of(c), 1.28, 1.10) } else { (of(c), 1.22, 1.03) };
+        let c = c.map(|v| ((lum + (v - lum) * sat) * more).clamp(0.0, 1.0));
+        let lum = of(c);
+        let c = if dark { c.map(|v| v / (1.0 + (lum / 0.48).powi(3)).cbrt()) } else { c.map(|v| v + (0.72 - lum).max(0.0) * 0.8) };
+        for i in 0..3 {
+            px[i] = (c[i].clamp(0.0, 1.0) * 255.0) as u8;
+        }
+    }
+    p
 }
 
+/// Paints with `draw`, and what marks the chosen one: a plate behind it, or an outline. Where that goes is only known once all is
+/// painted, so the first time nobody sees it.
+fn marked(p: &mut Painter, st: &State, draw: impl Fn(&mut Painter) -> Out) -> Out {
+    p.clip(Rect::default());
+    let out = draw(p);
+    p.unclip();
+    let plate = out.plate && st.pal.edge.is_none();
+    if let Some((r, q)) = out.ring.filter(|_| plate) {
+        p.fill(r, q, st.pal.raised);
+    }
+    let out = draw(p);
+    if let Some((r, q)) = out.ring.filter(|_| !plate) {
+        p.stroke(r, q, 2.0, st.pal.accent);
+    }
+    out
+}
 /// One view the way the compositor would show it.
 pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f32) -> Out {
     let mut out = Out::default();
     p.inner(r, |p| {
-        let mut ui = Ui::new(p, st, ctx);
-        views::draw(&mut ui, w);
-        out = ui.done();
-        if let Some((r, q)) = out.ring {
-            p.stroke(r, q, 2.0, st.pal.accent);
-        }
+        out = marked(p, st, |p| {
+            let mut ui = Ui::new(p, st, ctx);
+            views::draw(&mut ui, w);
+            ui.done()
+        });
         // As on the screen, where a dot goes beneath those before it.
         for s in out.sprites.iter().rev() {
             draw_sprite(p, &st.pal, &s.draw, s.r);
@@ -818,30 +886,40 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, scroll: f3
             p.text(t, if st.rtl { r.mirror(p.size.0) } else { *r }, *s);
             p.mirror(false);
         }
+        for (_, r) in &out.thumbs {
+            p.fill_gradient(*r, if matches!(w, What::Windows(_) | What::Carried(_)) { views::shot_radius(st) } else { 9.0 }, &[(0.0, rgb(0x2b3350)), (1.0, rgb(0x10131f))], false);
+        }
+        for m in &out.moving {
+            p.mirror(st.rtl);
+            let r = match &m.look {
+                Look::Cover { playing: false, .. } => m.r.center(m.r.w * Look::RESTING, m.r.h * Look::RESTING),
+                _ => m.r,
+            };
+            m.look.draw(p, if st.rtl { r.mirror(p.size.0) } else { r });
+            p.mirror(false);
+        }
         if let Some(r) = out.caret {
             p.fill(r, 0.8, st.pal.accent);
-        }
-        for (_, r) in &out.thumbs {
-            p.fill_gradient(*r, 9.0, &[(0.0, rgb(0x2b3350)), (1.0, rgb(0x10131f))], false);
         }
         if let Some((r, h)) = out.body {
             p.clip(r);
             p.inner(rect(r.x, r.y - scroll.min(h - r.h).max(0.0), r.w, h), |p| {
-                let mut ui = Ui::new(p, st, ctx);
-                views::body(&mut ui, w);
+                let o = marked(p, st, |p| {
+                    let mut ui = Ui::new(p, st, ctx);
+                    views::body(&mut ui, w);
+                    ui.done()
+                });
+                let ui = Ui::new(p, st, ctx);
                 if let Some(d) = st.pin_drag.as_ref().filter(|d| d.folder.is_some() == matches!(w, What::StartFolder(_))) {
                     for (i, tile) in d.tiles.iter().enumerate() {
                         if i != d.from {
-                            if let Some(&r) = ui.out.pin_cells.get(d.position(i)) {
+                            if let Some(&r) = o.pin_cells.get(d.position(i)) {
                                 views::start::paint_tile(&ui, r, tile, d.preview(i));
                             }
                         }
                     }
                 }
-                let o = ui.done();
-                if let Some((r, q)) = o.ring {
-                    p.stroke(r, q, 2.0, st.pal.accent);
-                }
+                ui.done();
                 if let Some(c) = o.caret {
                     p.fill(c, 0.8, st.pal.accent);
                 }
@@ -872,13 +950,14 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], open: Option<&What>, screen: 
     let sh = &gfx.shared;
     let mut ctx = Ctx { apps: 10, monitor: 1, w: screen.0, h: screen.1 };
     let edge = st.cfg.bar.edge;
-    let (mut all, mut beside) = (vec![], None);
+    let (mut all, mut beside, mut new) = (vec![], None, None);
     let (w, h) = match list.first() {
         None => {
             let panel = open.map(|w| Panel { what: w.clone(), monitor: ctx.monitor, from: source(st, sh, ctx, w), owner: None });
             all = overlay::arrange(st, sh, &mut ctx, panel.as_ref(), None);
+            new = st.news(ctx.monitor).map(|_| layout::news(st, ctx, views::size(st, sh, ctx, &What::News), &all, None, false));
             beside = panel.map(|p| (overlay::place_of(st, sh, ctx, &p, None), p.what));
-            let far = all.iter().map(|a| a.1).chain(beside.iter().map(|b| b.0)).map(|r| edge.seat(screen, r).far()).fold(90.0, f32::max);
+            let far = all.iter().map(|a| a.1).chain(beside.iter().map(|b| b.0)).chain(new).map(|r| edge.seat(screen, r).far()).fold(90.0, f32::max);
             edge.turn((edge.turn(screen).0, far + 40.0))
         }
         Some(x) => {
@@ -913,6 +992,14 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], open: Option<&What>, screen: 
                         glass(p, st, r, views::radius(st, &what, (r.w, r.h)));
                     }
                     view(p, st, ctx, &what, r, 0.0);
+                }
+                if let Some(r) = new.map(|r: Rect| r.offset(cut.0, cut.1)) {
+                    let flat = whole && edge.seat((w, h), r).far() <= layout::strip(st);
+                    let r = if flat { r.offset(sunk.0, sunk.1) } else { r };
+                    if !flat {
+                        glass(p, st, r, views::radius(st, &What::News, (r.w, r.h)));
+                    }
+                    view(p, st, ctx, &What::News, r, 0.0);
                 }
                 if let Some((r, what)) = &beside {
                     let r = r.offset(cut.0, cut.1);
@@ -973,6 +1060,8 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
                 p.blur(9);
             }
         }
+        let glass = liquid(&p, dark);
+        st.frost.insert(1, Bitmap::new(glass.w, glass.h, glass.bgra));
         st.desktops.insert(1, Bitmap::new(p.w, p.h, p.bgra));
     }
     st.colour(dark, st.accent);
@@ -1023,6 +1112,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.numbers.insert(st.apps[1].id.to_lowercase(), "3".into());
     st.switch = st.wins.iter().map(|w| w.hwnd).collect();
     st.selected = 1;
+    st.shapes = [(1, 1.78), (21, 0.62), (41, 1.3), (42, 1.6), (61, 1.0), (62, 2.1)].into();
     let mut cover = vec![];
     for y in 0..96u32 {
         for x in 0..96u32 {
@@ -1031,8 +1121,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         }
     }
     let cover = Arc::new(Pixels { w: 96, h: 96, bgra: cover });
-    let tint = smooth_core::color::accent(&cover.rgba());
-    st.cover = Some((cover.clone(), Bitmap::new(96, 96, cover.bgra.clone()), tint));
+    st.set_cover(cover.clone());
     st.track = Some(os::media::Track {
         app: "MSEdge".into(),
         title: "Northern Lights".into(),
@@ -1095,8 +1184,9 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.desks.shown = 1;
     st.wifi_ask = Some("Library".into());
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
-    st.screens = vec![os::power::Screen { monitor: 1, level: 0.7 }];
-    st.displays = [(1, "DELL U2723QE"), (2, "LG ULTRAGEAR (1)"), (3, "LG ULTRAGEAR (2)")].map(|(monitor, name)| Display { monitor, key: name.into(), name: name.into() }).to_vec();
+    st.screens = vec![os::power::Screen { monitor: 1, level: 0.7, own: true }];
+    st.displays =
+        [(1, "DELL U2723QE"), (2, "LG ULTRAGEAR (1)"), (3, "LG ULTRAGEAR (2)")].map(|(monitor, name)| Display { monitor, key: name.into(), name: name.into(), plugged: Default::default() }).to_vec();
     st.bars = vec![1, 2, 3];
     st.mode = Some(os::power::Mode::Balanced);
     st.can_hibernate = true;
@@ -1104,7 +1194,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.plans = vec![os::power::Plan { id: 1, name: "Balanced".into(), active: true }, os::power::Plan { id: 2, name: "High performance".into(), active: false }];
     const GB: u64 = 1 << 30;
     let disk = |letter, label: &str, free, total, busy| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB, busy };
-    let gpu = |id, name: &str, load, used, total, celsius| os::stats::Gpu { id, name: name.into(), load, used, total, celsius };
+    let gpu = |id, name: &str, load, used, total, celsius| os::stats::Gpu { id, name: name.into(), load, used, total, celsius, at: smooth_core::gpu::At::of(load < 0.01, used == 0) };
     st.stats = os::stats::Stats {
         cpu: 0.41,
         uptime: 3 * 86400 + 4 * 3600,

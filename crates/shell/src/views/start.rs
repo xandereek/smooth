@@ -135,7 +135,9 @@ pub fn middle(st: &State, ctx: Ctx, s: (f32, f32)) -> Rect {
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
-    ui.field(a.cut_top(48.0), Field::Search, tr("Search apps, files and the web"), Some(g::SEARCH), 15.0);
+    let field = a.cut_top(48.0);
+    ui.field(field, Field::Search, tr("Search apps, files and the web"), Some(g::SEARCH), 17.0);
+    ui.rises(Ui::field_sign(field), IconRef::Glyph(g::SEARCH));
     a.cut_top(12.0);
     if searching(st) {
         return results(ui, a);
@@ -231,16 +233,20 @@ fn folder_icon<'a>(ui: &Ui, r: Rect, apps: impl Iterator<Item = &'a str> + Clone
     }
 }
 
-pub fn drag_icon(ui: &Ui, tile: &Tile) {
-    let r = ui.p.area().center(ICON_SIZE, ICON_SIZE);
+fn icon_of(tile: &Tile) -> IconRef {
     match tile {
-        Tile::App(id) => app_icon(ui, r, id),
-        Tile::Folder(id) => {
-            if let Some(f) = ui.st.cfg.bar.start_pins.as_ref().and_then(|p| p.folder(*id)) {
-                folder_icon(ui, r, f.apps.iter().map(String::as_str));
-            }
-        }
+        Tile::App(id) => IconRef::App(id.clone()),
+        Tile::Folder(id) => IconRef::Folder(*id),
     }
+}
+pub fn folder_picture(ui: &Ui, id: u32, r: Rect) {
+    if let Some(f) = ui.st.cfg.bar.start_pins.as_ref().and_then(|p| p.folder(id)) {
+        folder_icon(ui, r, f.apps.iter().map(String::as_str));
+    }
+}
+
+pub fn drag_icon(ui: &Ui, tile: &Tile) {
+    ui.picture(&icon_of(tile), ui.p.area().center(ICON_SIZE, ICON_SIZE));
 }
 
 pub fn folder_size(st: &State, ctx: Ctx) -> (f32, f32) {
@@ -300,7 +306,9 @@ pub fn paint_tile(ui: &Ui, r: Rect, tile: &Tile, group: Option<&str>) {
         }
         (Tile::Folder(id), _) => {
             let Some(f) = pins.and_then(|p| p.folder(*id)) else { return };
-            folder_icon(ui, icon, f.apps.iter().map(String::as_str).chain(group));
+            if !ui.has_risen(&IconRef::Folder(*id), icon) {
+                folder_icon(ui, icon, f.apps.iter().map(String::as_str).chain(group));
+            }
             tile_name(ui, r, &f.name);
         }
     }
@@ -338,6 +346,7 @@ fn grid(ui: &mut Ui, a: &mut Rect, folder: Option<u32>) {
                     s.tip = Some(f.name.clone());
                 }
             }
+            ui.rises(tile_icon(q), icon_of(tile));
             paint_tile(ui, r, tile, None);
         }
     }
@@ -362,7 +371,9 @@ pub fn body(ui: &mut Ui) {
                 r = r.inset(2.0, 2.0);
                 ui.spot(r, name, 12.0, Act::Url(path.clone())).alt = Act::Open(What::Menu(Menu::File(path.clone())));
                 r.cut_left(8.0);
-                ui.picture(&IconRef::File(path.clone()), r.cut_left(28.0).center(26.0, 26.0));
+                let (pic, icon) = (r.cut_left(28.0).center(26.0, 26.0), IconRef::File(path.clone()));
+                ui.picture(&icon, pic);
+                ui.rises(pic, icon);
                 r.cut_left(10.0);
                 ui.text(name, r, 12.5, 400, c.text);
             }
@@ -387,6 +398,7 @@ pub fn body(ui: &mut Ui) {
             let q = r.inset(4.0, 3.0);
             ui.spot(q, &app.name, 16.0, Act::Launch(app.id.clone())).alt = Act::Open(What::Menu(Menu::StartApp(app.id.clone())));
             app_icon(ui, tile_icon(q), &app.id);
+            ui.rises(tile_icon(q), IconRef::App(app.id.clone()));
             tile_name(ui, r, &app.name);
         }
     }
@@ -416,6 +428,7 @@ fn list(ui: &mut Ui, mut a: Rect) {
                 let r = rect(r.x + by, r.y, r.w - by, r.h);
                 ui.spot(r, &app.name, 12.0, Act::Launch(app.id.clone())).alt = Act::Open(What::Menu(Menu::StartApp(app.id.clone())));
                 app_icon(ui, pic.offset(by, 0.0), &app.id);
+                ui.rises(pic.offset(by, 0.0), IconRef::App(app.id.clone()));
                 ui.text(&app.name, rect(text.x + by, r.y, text.w - by, r.h), 13.0, 400, c.text);
             }
         }
@@ -424,17 +437,6 @@ fn list(ui: &mut Ui, mut a: Rect) {
 
 fn results(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
-    let mut foot = a.cut_bottom(20.0);
-    for (key, what) in [("Enter", tr("Open")), ("Ctrl + Enter", tr("As administrator")), ("↑ ↓", tr("Choose")), ("Esc", tr("Close"))] {
-        let w = ui.p.measure(key, 11.0, 600) + 12.0;
-        let k = foot.cut_left(w);
-        ui.plate(k, 6.0, c.track);
-        ui.center(key, k, 11.0, 600, c.dim);
-        foot.cut_left(7.0);
-        let w = ui.p.measure(what, 11.5, 400) + 18.0;
-        ui.text(what, foot.cut_left(w), 11.5, 400, c.faint);
-    }
-    a.cut_bottom(12.0);
     let mut side = a.cut_right(a.w * 0.4);
     a.cut_right(14.0);
     if st.results.is_empty() {
@@ -445,9 +447,9 @@ fn results(ui: &mut Ui, mut a: Rect) {
         let r = a.cut_top(ROW);
         let q = r.inset(0.0, 1.5);
         if i == st.selected {
-            ui.out.ring = Some((q, 13.0));
+            (ui.out.ring, ui.out.plate) = (Some((q, 14.0)), true);
         }
-        let s = ui.spot(q, &format!("{}. {}", h.title, h.kind), 13.0, Act::Result(i));
+        let s = ui.spot(q, &format!("{}. {}", h.title, h.kind), 14.0, Act::Result(i));
         s.role = Role::Radio(i == st.selected);
         s.alt = match (&h.act, &h.icon) {
             (Act::Launch(id), _) => Act::Open(What::Menu(Menu::StartApp(id.clone()))),
@@ -455,10 +457,12 @@ fn results(ui: &mut Ui, mut a: Rect) {
             _ => Act::None,
         };
         let mut r = q.inset(10.0, 0.0);
-        ui.picture(&h.icon, r.cut_left(30.0).center(28.0, 28.0));
+        let pic = r.cut_left(30.0).center(28.0, 28.0);
+        ui.picture(&h.icon, pic);
+        ui.rises(pic, h.icon.clone());
         r.cut_left(12.0);
         let w = ui.p.measure(h.kind, 11.5, 400) + 4.0;
-        ui.right(h.kind, r.cut_right(w), 11.5, 400, c.faint);
+        ui.right(h.kind, r.cut_right(w), 11.5, 400, c.dim);
         r.cut_right(8.0);
         if h.sub.is_empty() {
             ui.text(&h.title, r, 13.5, 600, c.text);
