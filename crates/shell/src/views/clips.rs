@@ -57,7 +57,7 @@ pub fn draw(ui: &mut Ui) {
     ui.right(&n, foot.cut_right(w), 11.5, 400, c.faint);
     // With something typed, the space belongs to the search.
     let space = (!st.peek && st.draft(Field::Clips).is_empty()).then(|| (tr("Space"), tr("Enlarge")));
-    for (key, what) in [("Enter", tr("Paste")), ("Ctrl + Enter", tr("Only copy"))].into_iter().chain(space).chain([
+    for (key, what) in [("Enter", tr("Paste")), ("Shift + Enter", "Plain"), ("Ctrl + Enter", tr("Only copy"))].into_iter().chain(space).chain([
         ("Ctrl + P", tr("Keep")),
         ("Del", tr("Delete")),
         ("Esc", if st.peek { tr("Back") } else { tr("Close") }),
@@ -308,7 +308,39 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     }
     row.cut_right(6.0);
     ui.button(row, None, tr("Paste"), Kind::Primary, Act::Paste(i.id));
-    a.cut_bottom(10.0);
+    a.cut_bottom(8.0);
+
+    // One-click smart actions for colours, URL-encoded text, minified JSON, Base64, or messy multi-line text.
+    if let StashKind::Text(t) = &i.kind {
+        let mut smart: Vec<(String, String, Act)> = vec![];
+        if let Some(col) = i.color() {
+            let (hex, rgb, hsl) = (col.hex().to_uppercase(), col.css_rgb(), col.css_hsl());
+            smart.push(("HEX".into(), hex.clone(), Act::Copy(hex)));
+            smart.push(("RGB".into(), rgb.clone(), Act::Copy(rgb)));
+            smart.push(("HSL".into(), hsl.clone(), Act::Copy(hsl)));
+        } else {
+            if smooth_core::stash::clean_plain_text(t) != *t {
+                smart.push(("Paste plain".into(), "Strip newlines & extra spaces (Shift+Enter)".into(), Act::PastePlain(i.id)));
+            }
+            if let Some(dec) = smooth_core::stash::decode_url(t) {
+                smart.push(("Decode URL".into(), dec.clone(), Act::Copy(dec)));
+            }
+            if let Some(pretty) = smooth_core::stash::format_json(t) {
+                smart.push(("Format JSON".into(), "Copy pretty-printed JSON".into(), Act::Copy(pretty)));
+            }
+            if let Some(b64) = smooth_core::stash::decode_base64(t) {
+                smart.push(("Decode Base64".into(), b64.clone(), Act::Copy(b64)));
+            }
+        }
+        if !smart.is_empty() {
+            let bar = a.cut_bottom(28.0);
+            a.cut_bottom(8.0);
+            let cols = bar.columns(smart.len(), 6.0);
+            for ((label, tip, act), r) in smart.into_iter().zip(cols) {
+                ui.button(r, None, &label, Kind::Normal, act).tip = Some(tip);
+            }
+        }
+    }
 
     let mut facts = vec![ago(st, i.at), about(i)];
     if let Some(p) = i.picture.filter(|p| p.bytes > 0) {

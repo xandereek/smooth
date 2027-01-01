@@ -392,6 +392,7 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Act::Paste(id) => self.paste(id),
+            Act::PastePlain(id) => self.paste_plain(id),
             Act::StashCopy(id) => self.copy_item(id),
             Act::Words(path) => {
                 self.close(true);
@@ -425,6 +426,19 @@ impl App {
                     self.st.todos.remove(i);
                 }
                 self.todos_changed();
+            }
+            Act::AddTodo(text) => {
+                let today = self.st.today();
+                let (title, day) = match quickadd::parse(&text, today, today) {
+                    Some(e) => (e.title, e.day),
+                    None => (text.trim().to_string(), today),
+                };
+                if !title.is_empty() {
+                    self.st.todos.push(Todo { text: title.clone(), done: false, day });
+                    self.todos_changed();
+                    self.close(true);
+                    self.say("Added to-do", &title);
+                }
             }
             Act::Agent(id) => {
                 if self.st.toast.as_ref().is_some_and(|t| t.to == To::Thread(id.clone())) {
@@ -717,6 +731,22 @@ impl App {
                 if self.copy(&t) {
                     self.close(true);
                     self.say(tr("Copied"), &t);
+                }
+            }
+            Act::CopyIp => {
+                self.close(true);
+                let ip = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| {
+                    s.connect("1.1.1.1:80")?;
+                    s.local_addr()
+                });
+                match ip {
+                    Ok(addr) => {
+                        let s = addr.ip().to_string();
+                        if self.copy(&s) {
+                            self.say("Copied IP", &s);
+                        }
+                    }
+                    Err(_) => self.say("Could not read local IP", ""),
                 }
             }
             Act::Town(t) => {
@@ -1101,6 +1131,17 @@ impl App {
                     });
                 } else if !from.is_empty() {
                     self.say(tr("There is no such file"), &from);
+                }
+            }
+            Field::Alias => {
+                if let Some((k, target)) = smooth_core::search::parse_alias(&text) {
+                    clear(self);
+                    self.set_field(None);
+                    self.set(move |c| {
+                        c.search.aliases.insert(k.clone(), target.clone());
+                    });
+                } else if !text.trim().is_empty() {
+                    self.say("Use: key = https://…/%s", "");
                 }
             }
             Field::Name | Field::Words | Field::Engine | Field::Github => self.set_field(None),

@@ -357,8 +357,26 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
                         v.push(i(g::FOLDER, tr("Show in folder"), Act::Reveal(f.clone())));
                     }
                 }
-                StashKind::Text(_) if x.color().is_some() => v.extend(x.color().into_iter().flat_map(|c| [c.css_rgb(), c.css_hsl()]).map(|t| i(g::COPY, &t, Act::Copy(t.clone())))),
-                StashKind::Text(_) if x.link().is_some() => v.extend(x.link().map(|l| i(g::GLOBE, tr("Open link"), Act::Url(l.into())))),
+                StashKind::Text(_) if x.color().is_some() => {
+                    v.extend(x.color().into_iter().flat_map(|c| [c.hex().to_uppercase(), c.css_rgb(), c.css_hsl()]).map(|f| i(g::COPY, &f, Act::Copy(f.clone()))))
+                }
+                StashKind::Text(t) => {
+                    if smooth_core::stash::clean_plain_text(t) != *t {
+                        v.push(i(g::TEXT, "Paste clean plain text", Act::PastePlain(*id)));
+                    }
+                    if let Some(l) = x.link() {
+                        v.push(i(g::GLOBE, tr("Open link"), Act::Url(l.into())));
+                    }
+                    if let Some(dec) = smooth_core::stash::decode_url(t) {
+                        v.push(i(g::COPY, "Copy decoded URL", Act::Copy(dec)));
+                    }
+                    if let Some(pretty) = smooth_core::stash::format_json(t) {
+                        v.push(i(g::COPY, "Copy formatted JSON", Act::Copy(pretty)));
+                    }
+                    if let Some(b64) = smooth_core::stash::decode_base64(t) {
+                        v.push(i(g::COPY, "Copy decoded Base64", Act::Copy(b64)));
+                    }
+                }
                 StashKind::Image(p) => {
                     let reveal = st.shot_files.get(id).cloned().unwrap_or_else(|| p.clone());
                     v.extend([i(g::WINDOW, tr("Open"), Act::Url(p.clone())), i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(reveal))]);

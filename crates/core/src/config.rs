@@ -1003,6 +1003,9 @@ pub struct SearchCfg {
     pub folders: bool,
     /// App ids that are not among them; the search still finds those.
     pub hidden: Vec<String>,
+    /// User-defined Start shortcuts (`key` -> URL/path, optionally with `%s` for query words).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1271,6 +1274,7 @@ impl Default for SearchCfg {
             apps_as: AppsAs::Grid,
             folders: false,
             hidden: vec![],
+            aliases: BTreeMap::new(),
         }
     }
 }

@@ -3,7 +3,7 @@ use crate::state::*;
 use crate::ui::g;
 use smooth_core::i18n::{pair, tr};
 use smooth_core::removal::Remove;
-use smooth_core::{calc, quickadd, search};
+use smooth_core::{calc, convert, quickadd, search};
 use smooth_platform::apps::App;
 
 /// Pages of Windows settings and tools people look for: the name, what they might type instead, separated by commas, and
@@ -150,6 +150,8 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             quickadd::Sum::Days(n) => (smooth_core::i18n::plural(n, "day", "days"), q.to_string(), n.to_string()),
         };
         v.push(hit(&title, &sub, IconRef::Glyph(g::CALENDAR), tr("Result"), Act::Copy(copy), 1000));
+    } else if let Some(c) = convert::eval(q, comma) {
+        v.push(hit(&c.display, &c.detail, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(c.copy), 1000));
     } else if let Some(x) = calc::eval(q, comma, smooth_platform::util::thousand_points()) {
         let s = calc::show(x, comma);
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
@@ -158,7 +160,31 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     if let Some(s) = quickadd::timer(q) {
         v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::i18n::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
     }
-    if let Some((name, url)) = search::shortcut(q) {
+    if let Some(todo_text) = q.get(..5).filter(|p| p.eq_ignore_ascii_case("todo ")).map(|_| q[5..].trim()).filter(|t| !t.is_empty()) {
+        v.push(hit(&format!("Add to-do: {todo_text}"), "Home panel", IconRef::Glyph(g::TODO), tr("Command"), Act::AddTodo(todo_text.into()), 985));
+    }
+    let kill_prefix =
+        q.get(..5).filter(|p| p.eq_ignore_ascii_case("kill ")).map(|_| (true, q[5..].trim())).or_else(|| q.get(..6).filter(|p| p.eq_ignore_ascii_case("close ")).map(|_| (false, q[6..].trim())));
+    if let Some((force, target)) = kill_prefix.filter(|(_, t)| !t.is_empty()) {
+        for task in st.tasks.iter().filter(|t| !t.windows.is_empty()) {
+            let name = st.app_name(&task.id);
+            if let Some(s) = search::score(target, &name) {
+                let mut h = if force {
+                    hit(&format!("End {name}"), "Force end app windows", IconRef::App(task.id.clone()), tr("Command"), Act::EndTask(task.id.clone()), 970 + s / 20)
+                } else {
+                    hit(&format!("Close {name}"), "Close all windows", IconRef::App(task.id.clone()), tr("Command"), Act::CloseApp(task.id.clone()), 970 + s / 20)
+                };
+                h.more = if force { vec![(g::CLOSE, "Close gracefully", Act::CloseApp(task.id.clone()))] } else { vec![(g::CLOSE, "Force end task", Act::EndTask(task.id.clone()))] };
+                v.push(h);
+            }
+        }
+    }
+    if let Some((label, url)) = search::user_shortcut(&st.cfg.search.aliases, q) {
+        v.push(hit(&label, &url, IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url.clone()), 960));
+    } else if let Some(web_q) = q.strip_prefix('?').map(str::trim).filter(|s| !s.is_empty()) {
+        let (name, url) = st.cfg.search.web(web_q);
+        v.push(hit(&pair(name, web_q), &tr("Search with {}").replace("{}", name), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 960));
+    } else if let Some((name, url)) = search::shortcut(q) {
         v.push(hit(&pair(name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
     let other = search::other_layout(q);
@@ -202,6 +228,36 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         let found = |name: &str| if matches!(act, Act::Session(_)) { search::score_exact(q, name) } else { score(name) };
         if let Some(s) = found(tr(name)).max(found(name)) {
             v.push(hit(tr(name), smooth_core::APP, IconRef::Glyph(glyph), tr("Command"), act, s - 30));
+        }
+    }
+    // Extra power-user system commands and toggles.
+    let dnd = st.cfg.alerts.do_not_disturb;
+    let night_act = st.night.map_or_else(|| Act::Url("ms-settings:nightlight".into()), |on| Act::Night(!on));
+    let night_sub = match st.night {
+        Some(true) => "Turn off",
+        Some(false) => "Turn on",
+        None => "Open Night light settings",
+    };
+    let extra_commands: [(&str, &str, &str, char, Act, bool); 9] = [
+        ("Empty Recycle Bin", "empty bin, trash", "Windows", g::DELETE, Act::EmptyRecycleBin, true),
+        ("Dark mode", "dark theme", "Switch Windows & apps to dark", g::MOON, Act::AllDark(true), true),
+        ("Light mode", "light theme", "Switch Windows & apps to light", g::SUN, Act::AllDark(false), true),
+        ("Night light", "blue light", night_sub, g::NIGHT, night_act, true),
+        ("Do not disturb", "dnd, quiet", if dnd { "Turn off" } else { "Turn on" }, g::BELL, Act::Set(std::rc::Rc::new(|c| c.alerts.do_not_disturb ^= true)), true),
+        (if st.sound.muted { "Unmute" } else { "Mute" }, "mute, unmute, silence", "Toggle system audio", g::SPEAKER, Act::Mute, true),
+        ("Airplane mode", "flight mode", if st.net.airplane == Some(true) { "Turn off" } else { "Turn on" }, g::AIRPLANE, Act::Airplane(st.net.airplane != Some(true)), st.net.airplane.is_some()),
+        ("Restart Explorer", "explorer", "Restart Windows shell", g::RESTART, Act::RestartExplorer, true),
+        ("Copy local IP", "ip, ipv4, ip address", "Copy local IPv4 to clipboard", g::NETWORK, Act::CopyIp, true),
+    ];
+    for (name, aliases, sub, glyph, act, available) in extra_commands {
+        if !available {
+            continue;
+        }
+        let exact_only = matches!(act, Act::EmptyRecycleBin | Act::RestartExplorer);
+        let check = |w: &str| if exact_only { search::score_exact(q, w) } else { score(w) };
+        let alias_score = aliases.split(", ").filter_map(|w| search::score_exact(q, w)).max();
+        if let Some(s) = check(name).max(alias_score) {
+            v.push(hit(name, sub, IconRef::Glyph(glyph), tr("Command"), act, s - 25));
         }
     }
     // "Windows recovery" is the page "Recovery", while "Windows Update" has it in its name.
@@ -338,7 +394,6 @@ mod tests {
     fn settings_answer_to_what_people_call_them() {
         let st = state();
         for (q, name) in [
-            ("dark mode", "Colours"),
             ("resolution", "Display"),
             ("add or remove", "Installed apps"),
             ("bitlocker", "Device encryption"),
@@ -349,7 +404,28 @@ mod tests {
             let found: Vec<_> = results(&st, q).into_iter().filter(|h| h.title == name).collect();
             assert!(found.len() == 1 && results(&st, q)[0].title == name, "{q}");
         }
+        // "dark mode" now surfaces the instant Dark mode toggle first, with Windows Colours right behind it.
+        let dark = results(&st, "dark mode");
+        assert_eq!(dark[0].title, "Dark mode");
+        assert!(dark.iter().any(|h| h.title == "Colours"));
         assert!(!results(&st, "rkm").iter().any(|h| h.title == "Colours"), "letters here and there are not enough");
+    }
+    #[test]
+    fn supercharged_start_commands_and_conversions() {
+        let mut st = state();
+        st.tasks.push(smooth_core::tasks::Task { id: "Discord".into(), windows: vec![42], pinned: false });
+        st.apps.push(App { id: "Discord".into(), name: "Discord".into(), ..Default::default() });
+        st.cfg.search.aliases.insert("r".into(), "https://www.reddit.com/r/%s".into());
+
+        assert_eq!(results(&st, "100 km to mi")[0].title, "62.1371 mi");
+        assert_eq!(results(&st, "255 to hex")[0].title, "0xFF");
+        assert_eq!(results(&st, "kill disc")[0].title, "End Discord");
+        assert_eq!(results(&st, "close disc")[0].title, "Close Discord");
+        assert_eq!(results(&st, "todo buy milk")[0].title, "Add to-do: buy milk");
+        assert_eq!(results(&st, "empty bin")[0].title, "Empty Recycle Bin");
+        assert_eq!(results(&st, "dnd")[0].title, "Do not disturb");
+        assert_eq!(results(&st, "ip")[0].title, "Copy local IP");
+        assert_eq!(results(&st, "r rust")[0].title, "r: rust");
     }
     #[test]
     fn a_page_is_found_with_windows_in_front() {

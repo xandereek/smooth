@@ -1068,6 +1068,19 @@ fn search(l: &mut List) {
     if cfg.search.files {
         l.toggle("Everything", tr("While that program is running, it finds the files, on all disks"), cfg.search.everything, |c| c.search.everything ^= true);
     }
+    l.section("Custom shortcuts");
+    for (key, target) in &cfg.search.aliases {
+        let gone = key.clone();
+        l.button(
+            key,
+            target,
+            tr("Remove"),
+            Act::Set(Rc::new(move |c| {
+                c.search.aliases.remove(&gone);
+            })),
+        );
+    }
+    l.field("Add a shortcut", "Type key = url (use %s for search words) and press Enter", Field::Alias, "r = https://reddit.com/r/%s");
     l.section(tr("Start"));
     let look = |to: StartButton| Act::Set(Rc::new(move |c: &mut Config| c.bar.start_button = to));
     let now = cfg.bar.start_button;
@@ -1469,6 +1482,7 @@ mod tests {
             "pill.quiet",
             "search.own",
             "search.hidden",
+            "search.aliases",
             "alerts.muted",
             "alerts.no_flash",
             "weather.town",

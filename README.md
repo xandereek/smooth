@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/images/banner.webp" width="100%" alt="Smooth floating glass bar over three wallpapers"></p>
 <h1 align="center">Smooth</h1>
 <p align="center">A native Windows 11 desktop shell written in Rust — floating Liquid Glass islands, a dynamic media &amp; notification pill, Start menu, Quick Settings, and instant Alt+Tab.</p>
-<p align="center"><a href="https://github.com/xandereek/smooth/releases/latest">Download</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="docs/DESIGN.md">Architecture</a></p>
+<p align="center"><a href="https://github.com/xandereek/smooth/releases/latest">Download</a> · <a href="docs/FEATURES.md">Cheat Sheet</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="docs/DESIGN.md">Architecture</a></p>
 
 ![Dark theme: quick settings, home panel and Start above the bar](docs/images/dark.jpg)
 

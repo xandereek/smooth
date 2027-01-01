@@ -642,6 +642,8 @@ mod tests {
         let sh = shared();
         for i in [Island::Cpu, Island::Ai, Island::Wallpaper] {
             let (mut ctx, mut st) = screen(1920.0, 1080.0);
+            // Pin time of day so greeting/clock width doesn't flake around midnight.
+            st.now = smooth_core::date::Date::new(2026, 6, 15).at(14 * 60);
             (st.cfg.bar.left, st.cfg.bar.right) = (vec![], vec![]);
             st.cfg.bar.order = vec![Island::Apps, Island::Pill, i, Island::Status];
             let row = islands(&st, &sh, &mut ctx, None);

@@ -182,6 +182,8 @@ pub enum Field {
     Words,
     /// The address of a search engine of one's own.
     Engine,
+    /// A custom Start shortcut (`key = url`).
+    Alias,
     Filter,
     /// The search in what was copied.
     Clips,
@@ -309,6 +311,8 @@ pub enum Act {
     Only(Option<String>),
     /// Copy it and put it where the user was writing.
     Paste(u64),
+    /// Strip formatting/line breaks and paste clean single-line plain text.
+    PastePlain(u64),
     StashCopy(u64),
     StashPin(u64),
     StashDelete(u64),
@@ -322,6 +326,8 @@ pub enum Act {
     Edit(String),
     TodoDone(usize),
     TodoDelete(usize),
+    /// Add a to-do item directly from Start search (`todo ...`).
+    AddTodo(String),
     NoteOpen(u32),
     /// Show a thread of T3 Code.
     Agent(String),
@@ -383,6 +389,8 @@ pub enum Act {
     /// Take a file off the list of those opened last. The file itself stays.
     Unlist(String),
     Copy(String),
+    /// Copy the machine's local IPv4 address.
+    CopyIp,
     Town(Town),
     /// The weather is to be that of where the computer is.
     Here,

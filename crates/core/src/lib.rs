@@ -9,6 +9,7 @@ pub mod calc;
 pub mod calendars;
 pub mod codes;
 pub mod config;
+pub mod convert;
 pub mod copilot;
 pub mod counters;
 pub mod date;

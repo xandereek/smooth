@@ -1480,7 +1480,7 @@ impl App {
                 }
                 return;
             }
-            _ if self.clips_key(k, ctrl) => return,
+            _ if self.clips_key(k, ctrl, shift) => return,
             VK_TAB => return self.step(if shift { -1 } else { 1 }),
             VK_LEFT | VK_RIGHT if searching && !menu && !ctrl && !shift && self.search_side(k) => return,
             // The letters stand in rows, other menus are read down.
@@ -1496,6 +1496,12 @@ impl App {
             }
             VK_RETURN if self.focus.is_none() => {
                 if searching {
+                    let q = self.st.draft(Field::Search).trim().to_string();
+                    if shift && !ctrl && !q.is_empty() {
+                        let (_, url) = self.st.cfg.search.web(&q);
+                        self.act(Act::Url(url), self.keyboard());
+                        return;
+                    }
                     let hit = self.st.results.get(self.st.selected).cloned();
                     if let Some(h) = hit {
                         self.chose(&h);

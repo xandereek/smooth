@@ -245,7 +245,7 @@ impl App {
         }
     }
     /// The keyboard in the list; `false` when the key means nothing there.
-    pub fn clips_key(&mut self, k: VIRTUAL_KEY, ctrl: bool) -> bool {
+    pub fn clips_key(&mut self, k: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
         if self.panel() != Some(&What::Clips) || self.focus.is_some() || self.shown.menu.is_some() {
             return false;
         }
@@ -275,6 +275,7 @@ impl App {
                 let text = self.st.drafts.get(&Field::Clips);
                 let act = match k {
                     VK_RETURN if ctrl => Act::StashCopy(id),
+                    VK_RETURN if shift => Act::PastePlain(id),
                     VK_RETURN => Act::Paste(id),
                     VK_P if ctrl => Act::StashPin(id),
                     VK_SPACE if !ctrl && self.st.draft(Field::Clips).is_empty() => Act::Peek,
@@ -345,15 +346,38 @@ impl App {
     /// Copy it, go back to the window the user was in, and press Ctrl+V there.
     pub fn paste(&mut self, id: u64) {
         let Some(k) = self.st.stash.get(id).map(|i| i.kind.clone()) else { return };
+        self.paste_kind(k, true);
+    }
+    /// Strip extra whitespace/newlines from a text item and paste clean plain text.
+    pub fn paste_plain(&mut self, id: u64) {
+        let Some(k) = self.st.stash.get(id).map(|i| i.kind.clone()) else { return };
+        match k {
+            StashKind::Text(t) => {
+                let clean = smooth_core::stash::clean_plain_text(&t);
+                self.paste_kind(StashKind::Text(clean), false);
+            }
+            other => self.paste_kind(other, true),
+        }
+    }
+    fn paste_kind(&mut self, k: StashKind, promote: bool) {
         let to = self.before();
         // Windows does not pass keys on to a program that may do more than we may.
         let blocked = to == 0 || !wins::exists(to) || wins::is_shell(wins::pid(util::hwnd(to))) || wins::elevated(wins::pid(util::hwnd(to))) && !wins::elevated(std::process::id());
         if blocked || self.run.hands_off {
-            return self.copy_item(id);
+            if self.put(&k) {
+                if promote {
+                    self.keep(k);
+                }
+                self.close(true);
+                self.say(tr("Copied"), "");
+            }
+            return;
         }
         // Moving up is for when nobody is looking any more.
         self.close(false);
-        self.keep(k.clone());
+        if promote {
+            self.keep(k.clone());
+        }
         self.pasting = Some(Pasting { what: Some(k), to, since: Instant::now(), there: None });
         self.later(Tick::Paste, 0);
     }

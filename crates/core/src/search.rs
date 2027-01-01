@@ -213,6 +213,44 @@ pub fn program_score(query: &str, target: &str) -> Option<i32> {
     (query.len() > 1 && file.get(..query.len()).is_some_and(|f| f.eq_ignore_ascii_case(query))).then_some(290)
 }
 
+/// Parse a user-entered alias definition such as `r = https://reddit.com/r/%s` or `mail https://mail.google.com`.
+pub fn parse_alias(input: &str) -> Option<(String, String)> {
+    let s = input.trim();
+    let (raw_key, raw_target) = s.split_once('=').or_else(|| s.split_once(char::is_whitespace))?;
+    let key = raw_key.trim().to_ascii_lowercase();
+    let target = raw_target.trim().trim_matches('"');
+    if key.is_empty() || key.contains(char::is_whitespace) || target.is_empty() {
+        return None;
+    }
+    let target = if target.contains("://") || target.contains(":\\") || target.starts_with("\\\\") || target.starts_with("ms-settings:") { target.to_string() } else { format!("https://{target}") };
+    Some((key, target))
+}
+
+/// Match a user-defined Start shortcut from `aliases`. Supports both static keywords (e.g. `mail`)
+/// and parameterized `%s` templates (e.g. `r rust` with `r = https://reddit.com/r/%s`).
+pub fn user_shortcut(aliases: &std::collections::BTreeMap<String, String>, q: &str) -> Option<(String, String)> {
+    let q = q.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let low = q.to_ascii_lowercase();
+    if let Some(target) = aliases.get(&low).filter(|t| !t.contains("%s")) {
+        return Some((low, target.clone()));
+    }
+    let at = q.find(char::is_whitespace)?;
+    let key = q[..at].to_ascii_lowercase();
+    let rest = q[at..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let target = aliases.get(&key)?;
+    if target.contains("%s") {
+        Some((format!("{key}: {rest}"), target.replace("%s", &encode(rest))))
+    } else {
+        None
+    }
+}
+
 /// `yt lofi` and friends. Returns the label and the address.
 pub fn shortcut(query: &str) -> Option<(&'static str, String)> {
     let (key, rest) = query.trim().split_once(char::is_whitespace)?;
@@ -221,6 +259,7 @@ pub fn shortcut(query: &str) -> Option<(&'static str, String)> {
         return None;
     }
     let (name, base) = match key.to_lowercase().as_str() {
+        "g" | "google" => ("Google", "https://www.google.com/search?q="),
         "yt" => ("YouTube", "https://www.youtube.com/results?search_query="),
         "gh" => ("GitHub", "https://github.com/search?q="),
         "wiki" | "w" => return Some(("Wikipedia", wikipedia(crate::i18n::language_code(), rest))),
@@ -428,6 +467,8 @@ mod tests {
         for q in ["main.py", "run.sh", "README.md", "a.mxl"] {
             assert_eq!(as_url(q), None, "{q}");
         }
+        assert_eq!(shortcut("g rust lang"), Some(("Google", "https://www.google.com/search?q=rust%20lang".into())));
+        assert_eq!(shortcut("google weather"), Some(("Google", "https://www.google.com/search?q=weather".into())));
         assert_eq!(shortcut("yt lo fi").unwrap().1, "https://www.youtube.com/results?search_query=lo%20fi");
         assert_eq!(encode("zażółć"), "za%C5%BC%C3%B3%C5%82%C4%87");
     }
@@ -438,5 +479,17 @@ mod tests {
         }
         assert_eq!(shortcut("yt\t "), None);
         assert_eq!(shortcut("ytlo fi"), None);
+    }
+    #[test]
+    fn user_aliases_parse_and_resolve() {
+        let mut map = std::collections::BTreeMap::new();
+        let (k1, v1) = parse_alias("r = reddit.com/r/%s").unwrap();
+        let (k2, v2) = parse_alias("mail https://mail.google.com").unwrap();
+        map.insert(k1, v1);
+        map.insert(k2, v2);
+        assert_eq!(user_shortcut(&map, "r rust lang"), Some(("r: rust lang".into(), "https://reddit.com/r/rust%20lang".into())));
+        assert_eq!(user_shortcut(&map, "mail"), Some(("mail".into(), "https://mail.google.com".into())));
+        assert_eq!(user_shortcut(&map, "r"), None);
+        assert_eq!(parse_alias("onlykey"), None);
     }
 }

@@ -3,6 +3,26 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.8.2
+
+### New
+
+- **Smart Clipboard (`Win+V`, still memory-only)**:
+  - Press `Shift+Enter` (or click **Paste plain**) to strip messy line breaks, tabs, zero-width/non-breaking spaces, and curly quotes into clean single-line plain text without overwriting the original entry.
+  - Extended color detection (`#rgb`, `#rrggbb`, `rgb(r, g, b)`) with one-click **HEX**, **RGB**, and **HSL** copy buttons right inside the preview pane.
+  - Automatic one-click **Decode URL**, **Format JSON**, and **Decode Base64** actions in the preview pane and right-click menu.
+  - Clipboard text buffers are now volatile-zeroed in RAM on deletion, eviction, clear, and exit.
+- **Supercharged Start / Command Palette**:
+  - Instant unit & number-base converter (`100 km to mi`, `72 f to c`, `5'11" to cm`, `180 lb -> kg`, `16 gb to mb`, `100 mbps to mb/s`, `24 px to rem`, `255 to hex`, `42 to bin`, etc.) — press `Enter` to copy.
+  - Easy default-browser web search: press `Shift+Enter` on any Start query to search immediately, or prefix with `g <query>` / `google <query>` or `? <query>`.
+  - Power commands right in Start: `kill <app>`, `close <app>`, `todo <text>`, `empty bin`, `dark mode`, `light mode`, `night light`, `dnd`, `mute` / `unmute`, `airplane mode`, `ip` (copy local IPv4), and `restart explorer`.
+  - Custom user shortcuts under *Settings → Start and search → Custom shortcuts* (e.g. `r = https://reddit.com/r/%s` or `mail = https://mail.google.com`, preserved across settings resets).
+- Added a full power-user cheat sheet and feature reference in `docs/FEATURES.md`.
+
+### Fixed
+
+- Pinned the test clock in `layout::tests::an_open_widget_survives_a_tighter_bar` so midnight greeting length changes can't cause test flakes.
+
 ## 0.8.1
 
 ### New

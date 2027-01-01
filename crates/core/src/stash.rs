@@ -93,11 +93,10 @@ impl StashItem {
         let web = ["https://", "http://"].iter().any(|s| t.get(..s.len()).is_some_and(|p| p.eq_ignore_ascii_case(s)));
         (web && t.len() > 10 && !t.contains(char::is_whitespace)).then_some(t)
     }
-    /// The colour, when the text is `#rrggbb` and nothing else.
+    /// The colour, when the text is `#rrggbb`, `#rgb`, or `rgb(r, g, b)`.
     pub fn color(&self) -> Option<Color> {
         let StashKind::Text(t) = &self.kind else { return None };
-        let t = t.trim();
-        (t.len() == 7 && t.starts_with('#')).then(|| Color::parse(t)).flatten()
+        parse_color(t)
     }
     /// The beginning of a text in one line.
     pub fn line(&self) -> String {
@@ -154,6 +153,193 @@ impl StashItem {
     }
     fn is_image(&self) -> bool {
         matches!(self.kind, StashKind::Image(_))
+    }
+}
+
+/// Parse `#rrggbb`, `#rgb`, or `rgb(r, g, b)` CSS colour strings.
+pub fn parse_color(s: &str) -> Option<Color> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix('#') {
+        if hex.len() == 6 {
+            return Color::parse(t);
+        }
+        if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut full = String::with_capacity(7);
+            full.push('#');
+            for c in hex.chars() {
+                full.push(c);
+                full.push(c);
+            }
+            return Color::parse(&full);
+        }
+        return None;
+    }
+    let low = t.to_ascii_lowercase();
+    let inner = low.strip_prefix("rgb(")?.strip_suffix(')')?;
+    let parts: Vec<&str> = inner.split(',').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let r: u8 = parts[0].trim().parse().ok()?;
+    let g: u8 = parts[1].trim().parse().ok()?;
+    let b: u8 = parts[2].trim().parse().ok()?;
+    Some(crate::color::rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32))
+}
+
+/// Normalize copied text into clean single-line plain text: collapses line breaks, tabs,
+/// non-breaking / zero-width spaces, and straightens curly quotes.
+pub fn clean_plain_text(s: &str) -> String {
+    let mut cleaned = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' => {}
+            '\u{00a0}' => cleaned.push(' '),
+            '\u{201c}' | '\u{201d}' => cleaned.push('"'),
+            '\u{2018}' | '\u{2019}' => cleaned.push('\''),
+            _ => cleaned.push(c),
+        }
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Decode percent-encoded URLs or query strings when at least one valid `%XX` sequence is present.
+pub fn decode_url(s: &str) -> Option<String> {
+    let t = s.trim();
+    if !t.contains('%') {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut decoded_any = false;
+    let mut in_query = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'?' => {
+                in_query = true;
+                out.push(b'?');
+                i += 1;
+            }
+            b'+' if in_query => {
+                out.push(b' ');
+                decoded_any = true;
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    decoded_any = true;
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    if !decoded_any {
+        return None;
+    }
+    let result = String::from_utf8(out).ok()?;
+    (result != t).then_some(result)
+}
+
+/// Pretty-print valid JSON objects or arrays when they differ from the input (e.g. minified JSON).
+pub fn format_json(s: &str) -> Option<String> {
+    let t = s.trim();
+    if !((t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'))) {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(t).ok()?;
+    let pretty = serde_json::to_string_pretty(&val).ok()?;
+    (pretty != t).then_some(pretty)
+}
+
+/// Decode standard or URL-safe Base64 into printable UTF-8 text, filtering out ordinary words.
+pub fn decode_base64(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.len() < 8 || t.len() > 32_768 || t.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    // Avoid false positives on plain dictionary words or simple identifiers.
+    let has_pad = t.ends_with('=');
+    let has_digit_or_sym = t.bytes().any(|b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'-' | b'_'));
+    let has_upper = t.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = t.bytes().any(|b| b.is_ascii_lowercase());
+    if !has_pad && !(has_digit_or_sym && (has_upper || has_lower)) && !(t.len() >= 12 && has_upper && has_lower) {
+        return None;
+    }
+    let raw = t.trim_end_matches('=');
+    if raw.len() % 4 == 1 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(raw.len() * 3 / 4);
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let a = val(bytes[i])?;
+        let b = val(*bytes.get(i + 1)?)?;
+        out.push((a << 2) | (b >> 4));
+        if let Some(&c_raw) = bytes.get(i + 2) {
+            let c = val(c_raw)?;
+            out.push((b << 4) | (c >> 2));
+            if let Some(&d_raw) = bytes.get(i + 3) {
+                let d = val(d_raw)?;
+                out.push((c << 6) | d);
+            }
+        }
+        i += 4;
+    }
+    let text = String::from_utf8(out).ok()?;
+    let printable = !text.trim().is_empty() && text.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'));
+    (printable && text != t).then_some(text)
+}
+
+/// Scrub a string's heap buffer in place using volatile writes so freed clipboard text
+/// does not linger in process RAM after deletion, eviction, or exit.
+pub fn scrub_string(s: &mut String) {
+    // SAFETY: writing 0x00 to every byte keeps the buffer valid UTF-8 (all ASCII NUL),
+    // and `clear()` resets length to 0 immediately after.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
+impl StashKind {
+    pub fn scrub(&mut self) {
+        match self {
+            StashKind::Text(t) => scrub_string(t),
+            StashKind::Code { code, from } => {
+                scrub_string(code);
+                scrub_string(from);
+            }
+            StashKind::Files(files) => {
+                for f in files.iter_mut() {
+                    scrub_string(f);
+                }
+                files.clear();
+            }
+            StashKind::Image(p) => scrub_string(p),
+        }
     }
 }
 
@@ -247,6 +433,23 @@ fn lasting<S: Serializer>(items: &[StashItem], s: S) -> Result<S::Ok, S::Error> 
     s.collect_seq(items.iter().filter(|i| !i.passing()))
 }
 
+impl Drop for Stash {
+    fn drop(&mut self) {
+        for item in &mut self.items {
+            item.kind.scrub();
+        }
+    }
+}
+
+/// Extract image paths from retiring items and zeroize their in-memory buffers before drop.
+fn retire(mut gone: Vec<StashItem>) -> Vec<String> {
+    let imgs = images(&gone);
+    for item in &mut gone {
+        item.kind.scrub();
+    }
+    imgs
+}
+
 impl Stash {
     /// How many are kept unless something else is wanted, not counting pinned ones: pictures, and everything else.
     pub const PICTURES: usize = Self::pictures(Self::OTHERS);
@@ -287,7 +490,7 @@ impl Stash {
             let sum: u64 = of.iter().map(|&i| self.items[i].weight()).sum();
             match of.last() {
                 Some(&last) if of.len() > 1 && (of.len() > most || sum > bytes) => gone.push(self.items.remove(last)),
-                _ => return images(&gone),
+                _ => return retire(gone),
             }
         }
     }
@@ -297,7 +500,7 @@ impl Stash {
     pub fn remove(&mut self, id: u64) -> Vec<String> {
         let (gone, keep) = std::mem::take(&mut self.items).into_iter().partition(|i| i.id == id);
         self.items = keep;
-        images(&gone)
+        retire(gone)
     }
     /// Let go of what is too much, or older than that many days (0: any age), but not of what is pinned.
     /// `None` if there was nothing of the kind; otherwise its image files.
@@ -308,20 +511,22 @@ impl Stash {
         let n = self.items.len();
         let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items).into_iter().partition(old);
         self.items = keep;
-        let gone = [images(&gone), self.trim(false), self.trim(true)].concat();
+        let gone = [retire(gone), self.trim(false), self.trim(true)].concat();
         (self.items.len() < n).then_some(gone)
     }
     /// Older versions wrote login codes down. True if there were any.
     pub fn forget_codes(&mut self) -> bool {
         let n = self.items.len();
-        self.items.retain(|i| !i.passing());
+        let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items).into_iter().partition(|i| i.passing());
+        self.items = keep;
+        retire(gone);
         self.items.len() < n
     }
     /// Pinned things survive.
     pub fn clear(&mut self) -> Vec<String> {
         let (keep, gone) = std::mem::take(&mut self.items).into_iter().partition(|i| i.pinned);
         self.items = keep;
-        images(&gone)
+        retire(gone)
     }
     /// What fits a query, pinned ones first, then the newest. Every word has to be in there somewhere.
     pub fn find(&self, query: &str, sort: Sort) -> Vec<u64> {
@@ -578,5 +783,26 @@ mod tests {
         let s: Stash = serde_json::from_str(r#"{"items":[{"id":7,"at":5,"pinned":true,"kind":{"Image":"x.png"}}],"next":7}"#).unwrap();
         assert_eq!((s.items[0].picture, s.items[0].pinned), (None, true));
         assert!(!serde_json::to_string(&s).unwrap().contains("picture"));
+    }
+    #[test]
+    fn smart_clipboard_transforms_and_colors() {
+        assert_eq!(clean_plain_text("  “Hello”,\r\n\tworld\u{00a0}  from\u{200b} ‘Smooth’  "), "\"Hello\", world from 'Smooth'");
+        assert_eq!(parse_color("#3bf").map(|c| c.hex()).as_deref(), Some("#33bbff"));
+        assert_eq!(parse_color("rgb(59, 130, 246)").map(|c| c.hex()).as_deref(), Some("#3b82f6"));
+        assert_eq!(parse_color("rgb(300, 0, 0)"), None);
+        assert_eq!(decode_url("https://example.com/search?q=hello+world%21&a=%C3%A9").as_deref(), Some("https://example.com/search?q=hello world!&a=é"));
+        assert_eq!(decode_url("https://example.com/plain"), None);
+        assert!(format_json(r#"{"a":1,"b":[2,3]}"#).unwrap().contains('\n'));
+        assert_eq!(format_json("not json"), None);
+        assert_eq!(decode_base64("SGVsbG8gd29ybGQh").as_deref(), Some("Hello world!"));
+        assert_eq!(decode_base64("Settings"), None);
+        let mut secret = String::from("top-secret-clipboard-text");
+        let ptr = secret.as_ptr();
+        let len = secret.len();
+        scrub_string(&mut secret);
+        assert!(secret.is_empty());
+        // Verify the underlying allocation was actually overwritten with zeros before drop.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        assert!(bytes.iter().all(|&b| b == 0));
     }
 }

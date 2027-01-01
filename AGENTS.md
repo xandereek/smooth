@@ -66,6 +66,10 @@ Multiple people and AI assistants work on this repository. To avoid stepping on 
 ### H. Automatic `Pictures\Screenshots` Saving
 - Captured screenshots automatically save to `Pictures\Screenshots` (without duplicating Snipping Tool's own saves), and **Show in folder** opens the saved file directly.
 
+### I. Smart Clipboard & Supercharged Start (`docs/FEATURES.md`)
+- **Smart Clipboard (`Win+V`, still memory-only):** `Shift+Enter` pastes cleaned single-line plain text (`Act::PastePlain`); `crates/core/src/stash.rs` scrubs retiring/dropped clipboard text buffers in RAM via volatile zero writes (`scrub_string`), provides extended color parsing (`#rgb`, `#rrggbb`, `rgb(...)`) with one-click HEX/RGB/HSL chips, and offers one-click URL decoding, JSON pretty-printing, and Base64 decoding in `views/clips.rs` and `Menu::Stash`.
+- **Supercharged Start (`crates/core/src/convert.rs`, `crates/core/src/search.rs`, `crates/shell/src/search.rs`, `crates/shell/src/input.rs`):** instant unit & base converter (`100 km to mi`, `72 f to c`, `5'11" to cm`, `255 to hex`, etc.), instant default-browser web search (`Shift+Enter` on any query, `g`/`google <query>`, `? <query>`), `kill <app>` / `close <app>`, `todo <text>`, quick system commands (`empty bin`, `dark mode`, `light mode`, `night light`, `dnd`, `mute`, `airplane mode`, `ip`, `restart explorer`), and custom user shortcuts (`search.aliases` in `config.toml` and *Settings → Start and search*, preserved on settings reset).
+
 ---
 
 ## 3. Intentional Fork Defaults (`crates/core/src/config.rs`)
