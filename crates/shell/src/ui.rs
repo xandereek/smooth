@@ -683,7 +683,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         let plates = |long: f32, knob: Rect| {
             let mut all = vec![bare(line, c.text.alpha(0.2)), bare(place(rect(line.x, line.y, long, line.h)), c.text.alpha(0.88))];
             let drop = self.grip(place(knob), held && hot);
-            all.extend(drop.map(|p| Plate { color: seen(p.color), rim: if c.dark { p.rim } else { Color::WHITE.alpha(0.0) }, ..p }));
+            all.extend(drop.map(|p| Plate { color: seen(p.color), rim: seen(if c.dark || held { p.rim } else { Color::WHITE.alpha(0.0) }), ..p }));
             all
         };
         let (now, from) = (plates(long, knob), plates(0.0, rect(line.x, line.y, line.h, line.h)));

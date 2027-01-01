@@ -334,6 +334,7 @@ impl Small {
 enum Job {
     Draw { shapes: Vec<LiquidShape>, rest: Vec<Rect>, params: LiquidParams, moves: bool, most: u32, again: bool },
     Live(Option<Vec<isize>>),
+    Pause(bool),
     Wallpaper(ID3D11ShaderResourceView),
 }
 
@@ -388,6 +389,10 @@ impl LiquidTarget {
     /// Show the windows behind it, without `ours`, or stop with `None`. Until the first picture is there the glass is plain.
     pub fn set_live(&self, ours: Option<&[isize]>) {
         let _ = self.jobs.send(Job::Live(ours.map(|o| o.to_vec())));
+    }
+    /// Rest capture comparisons and wakeups while no glass is visible, without tearing down the capture session.
+    pub fn set_paused(&self, paused: bool) {
+        let _ = self.jobs.send(Job::Pause(paused));
     }
     /// It is the desktop that it shows, and not the wallpaper.
     pub fn shows_desktop(&self) -> bool {
@@ -591,6 +596,11 @@ impl Canvas {
                 let _ = self.render(&shapes, &rest, params, moves, most);
             }
             Job::Live(ours) => self.set_live(ours),
+            Job::Pause(paused) => {
+                if let Some(b) = &mut self.behind {
+                    b.set_paused(paused);
+                }
+            }
             Job::Wallpaper(srv) => {
                 (self.sharp_srv, self.has_backdrop, self.desktop) = (srv, true, false);
                 self.blurred.clear();
@@ -608,7 +618,13 @@ impl Canvas {
             }
             return;
         };
-        if self.behind.is_some() || self.starting.is_some() {
+        if let Some(b) = &mut self.behind {
+            let ours: Vec<HWND> = ours.iter().map(|h| HWND(*h as _)).collect();
+            b.update_excluded(&ours);
+            b.set_paused(false);
+            return;
+        }
+        if self.starting.is_some() {
             return;
         }
         // Windows takes up to 200 ms for it.
@@ -621,8 +637,8 @@ impl Canvas {
         };
         self.starting = std::thread::Builder::new().name("behind".into()).spawn(start).ok().map(|_| rx);
         self.pending = self.starting.is_some() && !self.desktop;
-        // Until it is there, what is on the screen right now stands in for it. Plain glass would be dark for as long.
-        if self.pending {
+        // Only if there is not even a wallpaper yet: a synchronous GDI screen readback stalls DWM during desktop switches.
+        if self.pending && !self.has_backdrop {
             if let Some(srv) = self.at_once() {
                 (self.sharp_srv, self.has_backdrop, self.pending, self.clear) = (srv, true, false, 1.0);
                 self.blurred.clear();

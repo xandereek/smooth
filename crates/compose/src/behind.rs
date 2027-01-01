@@ -62,21 +62,31 @@ struct Shared {
     list: AtomicU64,
     /// Pictures from before this change of the list may show a window that has to be left out.
     since: AtomicU64,
+    /// While the glass is out of sight over normal windows, keep the newest picture without comparing or waking anyone.
+    paused: AtomicBool,
     wake: Box<dyn Fn() + Send + Sync>,
 }
 impl Shared {
     /// Never leaves pictures in the pool: when it is full Windows drops the newer ones, and a still screen sends no other.
     fn arrived(&self, pool: &Direct3D11CaptureFramePool) {
+        let paused = self.paused.load(SeqCst);
         let (mut newest, mut touched) = (None, false);
         while let Ok(f) = pool.TryGetNextFrame() {
             let list = iteration(&f);
             if list < self.since.load(SeqCst) {
                 continue;
             }
-            touched |= self.list.swap(list, SeqCst) != list || self.touches(&f);
+            let changed_list = self.list.swap(list, SeqCst) != list;
+            if !paused {
+                touched |= changed_list || self.touches(&f);
+            }
             newest = Some(f);
         }
         let Some(f) = newest else { return };
+        if paused {
+            *self.fresh.lock().unwrap() = Some(f);
+            return;
+        }
         // Here and not in `poll`: the graphics card takes a moment for the answer, and the main thread has no time to wait.
         touched = touched && !self.touched.load(SeqCst) && self.differs(&f);
         *self.fresh.lock().unwrap() = Some(f);
@@ -209,6 +219,7 @@ pub(crate) struct Behind {
     held: Option<Direct3D11CaptureFrame>,
     /// The caller looks at other places now, so it gets the picture even if nothing has changed.
     again: bool,
+    paused: bool,
 }
 
 // Everything in it may be used from any thread, though not by two at once.
@@ -236,6 +247,7 @@ impl Behind {
                 touched: AtomicBool::new(false),
                 list: AtomicU64::new(u64::MAX),
                 since: AtomicU64::new(0),
+                paused: AtomicBool::new(false),
                 wake: Box::new(wake),
             });
             let Ok(display) = display else {
@@ -243,7 +255,7 @@ impl Behind {
                 return Err(Error::new(E_NOINTERFACE, "this Windows cannot leave windows out of a capture"));
             };
             // From here on `drop` closes everything.
-            let mut me = Self { device, pool, session, display, shared, size, excluded: vec![], held: None, again: false };
+            let mut me = Self { device, pool, session, display, shared, size, excluded: vec![], held: None, again: false, paused: false };
             me.session.SetIsCursorCaptureEnabled(false)?;
             // Without it Windows draws a yellow frame around the whole screen, and that is worse than no live picture.
             me.session.SetIsBorderRequired(false)?;
@@ -275,6 +287,26 @@ impl Behind {
         }
         self.excluded = windows.iter().map(|h| h.0 as isize).collect();
         Ok(())
+    }
+
+    pub fn update_excluded(&mut self, windows: &[HWND]) {
+        if self.excluded.len() != windows.len() || self.excluded.iter().zip(windows).any(|(a, b)| *a != b.0 as isize) {
+            let _ = self.send(windows);
+        }
+    }
+
+    /// Rest while the glass is tucked away behind ordinary windows, and wake at full rate without restarting capture.
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        self.shared.paused.store(paused, SeqCst);
+        let interval = if paused { 5_000_000 } else { 10_000 };
+        let _ = self.session.SetMinUpdateInterval(TimeSpan { Duration: interval });
+        if !paused {
+            self.again = true;
+        }
     }
 
     /// The places the glass needs, in pixels of the monitor and with all it bends and blurs into view. What is drawn anywhere

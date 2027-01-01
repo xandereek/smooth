@@ -1218,7 +1218,7 @@ impl App {
             }
             Tick::Hold => self.finger_held(),
             Tick::Pushed => self.pushed(),
-            Tick::Pulled => self.song_returns(),
+            Tick::Pulled => self.song_settled(),
             Tick::Hop => self.hop(),
             Tick::Arrived => std::mem::take(&mut self.arriving).into_iter().for_each(|h| self.feels(h, Poke::Dip)),
             Tick::Switcher => self.open_switcher(),
@@ -1974,7 +1974,10 @@ impl App {
                 self.dirty |= topic::APPS;
             }
             Msg::NotSaved(p) => self.not_saved(&p),
-            Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
+            Msg::Windows(wins::Change::List) => {
+                let delay = if os::desks::moved().is_some_and(|t| t < Duration::from_millis(200)) { 120 } else { 40 };
+                self.after(Tick::Windows, delay);
+            }
             Msg::Windows(wins::Change::Foreground) => {
                 self.tray_foreground(false);
                 self.replace_start();

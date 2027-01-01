@@ -110,7 +110,7 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         return (ctx.w, ctx.h);
     }
     let filter = if st.draft(Field::Filter).is_empty() { 0.0 } else { 40.0 };
-    if st.switch.is_empty() {
+    if st.switch_on(ctx.monitor).is_empty() {
         return (380.0, 130.0 + filter);
     }
     let (w, h) = placed(st, ctx).1;
@@ -300,6 +300,15 @@ mod tests {
     #[test]
     fn minimized_windows_have_a_picture_too() {
         assert_eq!(drawn(&mut state(), &[(1, "", false), (2, "", true)]), [1, 2]);
+    }
+    #[test]
+    fn an_empty_screen_has_room_for_its_message() {
+        let mut st = state();
+        st.stays = true;
+        st.wins.push(smooth_platform::wins::Win { hwnd: 1, title: "Other".into(), aumid: String::new(), exe: String::new(), pid: 1, minimized: false, monitor: 2 });
+        st.switch.push(1);
+        assert!(st.switch_on(1).is_empty() && st.switch_on(2) == [(0, 1)]);
+        assert!(!out(&mut st, &[]).spots.iter().any(|s| matches!(s.act, Act::Window(_))));
     }
     #[test]
     fn the_window_under_the_pointer_can_be_closed() {
