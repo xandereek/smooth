@@ -300,6 +300,9 @@ pub struct Overlay {
     style: GlassStyle,
     wall: Option<Layer>,
     liquid: Option<LiquidTarget>,
+    /// Reusable per-frame buffers for `render_liquid` to avoid allocating on every main-loop tick.
+    liquid_shapes: Vec<LiquidShape>,
+    liquid_rest: Vec<Rect>,
     /// The windows that Liquid Glass leaves out of what it shows, if it shows any.
     ours: Option<Vec<isize>>,
     /// Whether anybody could see it the last time.
@@ -429,6 +432,8 @@ impl Overlay {
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st), edge.inward(-1.0))?,
             wall: None,
             liquid: None,
+            liquid_shapes: Vec::with_capacity(16),
+            liquid_rest: Vec::with_capacity(16),
             ours: None,
             seen: false,
             lens: Lens::new(gfx)?,
@@ -570,6 +575,16 @@ pub struct LiquidSetup<'a> {
 }
 
 impl Overlay {
+    /// Release panel-only Liquid Glass blur targets while idle.
+    pub fn trim_liquid(&self) {
+        if let Some(target) = &self.liquid {
+            target.trim();
+        }
+    }
+    /// Whether this monitor's Liquid Glass is currently capturing the live desktop.
+    pub fn shows_desktop(&self) -> bool {
+        self.liquid.as_ref().is_some_and(|t| t.shows_desktop())
+    }
     /// Glass made of a Liquid Glass swapchain, a blurred picture of the wallpaper, live blur, or a plain colour.
     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>, liquid: Option<LiquidSetup<'_>>) -> Result<()> {
         let wall_brush: Option<CompositionBrush> = if !solid {
@@ -594,7 +609,7 @@ impl Overlay {
                     self.liquid = LiquidTarget::new(engine.clone(), &self.gfx.compositor, self.m.id, self.m.w as u32, self.m.h as u32, wake).ok();
                 }
                 self.ours = ours.map(|o| o.to_vec());
-                if let Some(target) = &self.liquid {
+                if let Some(target) = &mut self.liquid {
                     target.set_live(self.ours.as_deref().filter(|_| self.seen));
                     if let Some(w) = raw_wall.filter(|_| ours.is_none() || !target.shows_desktop()) {
                         target.set_wallpaper(w.w, w.h, &w.bgra);
@@ -683,7 +698,7 @@ impl Overlay {
                 // What it showed last would be old the next time.
                 if let Some(target) = &mut self.liquid {
                     target.set_live(None);
-                    target.render(vec![], vec![], LiquidParams::from_palette(&st.pal, self.scale, None), false, most);
+                    target.render(&[], &[], LiquidParams::from_palette(&st.pal, self.scale, None), false, most);
                 }
             }
             return;
@@ -694,12 +709,14 @@ impl Overlay {
         // The compositor has moved everything on by the time this can be seen.
         let now = Instant::now() + frames::step();
         let whole = self.whole(st);
-        let mut shapes = Vec::with_capacity(16);
-        let mut rest = Vec::with_capacity(16);
+        let news_flat = self.news.as_ref().is_some_and(|(s, _)| whole && self.flat(s.rect));
+        self.liquid_shapes.clear();
+        self.liquid_rest.clear();
         // So wide is the glass that is all clear, and the one that is all frosted (`panel_t` in the shader).
         let frosted = (72.0 + (175.0 - 72.0) * self.frost.value(now).clamp(0.0, 1.0)) * self.scale;
         let mut moves = !self.frost.settled(now);
         let mut expanding = news;
+        let (shapes, rest) = (&mut self.liquid_shapes, &mut self.liquid_rest);
         let mut push_glass = |g: &Glass| {
             let (sh, to) = (g.seen(now), g.target().rect);
             moves |= g.moves(now);
@@ -740,7 +757,7 @@ impl Overlay {
                 push_glass(&s.glass);
             }
         }
-        if let Some((s, _)) = self.news.as_ref().filter(|(s, _)| !(whole && self.flat(s.rect)) && (s.glass.visible() || s.glass.leaving())) {
+        if let Some((s, _)) = self.news.as_ref().filter(|(s, _)| !news_flat && (s.glass.visible() || s.glass.leaving())) {
             push_glass(&s.glass);
         }
         for s in [&self.pop, &self.sheet, &self.note, &self.menu, &self.submenu, &self.tip, &self.cargo].into_iter().flatten().filter(|s| !s.glass.holds()) {
@@ -758,7 +775,7 @@ impl Overlay {
         let params = LiquidParams { neck: start.and_then(|s| s.glass.melts(now)), ..LiquidParams::from_palette(&st.pal, self.scale, pointer) };
         if let Some(target) = &mut self.liquid {
             if !target.waits(expanding) {
-                target.render(shapes, rest, params, moves, most);
+                target.render(&self.liquid_shapes, &self.liquid_rest, params, moves, most);
             }
         }
     }

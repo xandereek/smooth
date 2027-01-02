@@ -38,6 +38,7 @@ impl Turn {
 pub static WEATHER: Turn = Turn(AtomicU64::new(0));
 pub static TOWNS: Turn = Turn(AtomicU64::new(0));
 pub static CALENDARS: Turn = Turn(AtomicU64::new(0));
+pub static GOOGLE: Turn = Turn(AtomicU64::new(0));
 pub static GITHUB: Turn = Turn(AtomicU64::new(0));
 pub static DOCUMENTS: Turn = Turn(AtomicU64::new(0));
 
@@ -117,6 +118,11 @@ pub enum Msg {
     /// Latitude and longitude of this computer, if Windows tells.
     Here(u64, Option<(f64, f64)>),
     Events(u64, Vec<Event>),
+    GoogleSignedIn(Result<String, String>),
+    GoogleSynced(u64, Result<os::google::SyncData, String>),
+    GoogleEventCreated(String, Result<smooth_core::google::GoogleEvent, String>),
+    GoogleTaskCreated(String, Result<smooth_core::store::Todo, String>),
+    GoogleFailed(String),
     Github(u64, Vec<(Date, u8, u32)>),
     Limits(Vec<Plan>, Found),
     /// One of the programs has answered, or a file with limits was written.
@@ -630,6 +636,64 @@ pub fn github(link: &Link, user: &str) {
     thread("github", move || {
         if let Ok(t) = os::web::get(&url) {
             link.send(Msg::Github(turn, feeds::contributions(&t)));
+        }
+    });
+}
+
+pub fn google_sign_in(link: &Link, client_id: String, client_secret: String) {
+    let link = link.clone();
+    thread("google-auth", move || {
+        link.send(Msg::GoogleSignedIn(os::google::sign_in(&client_id, &client_secret)));
+    });
+}
+
+pub fn google_sync(link: &Link, calendar: bool, tasks: bool) {
+    if !calendar && !tasks {
+        return;
+    }
+    let (link, turn) = (link.clone(), GOOGLE.next());
+    thread("google-sync", move || {
+        link.send(Msg::GoogleSynced(turn, os::google::sync(calendar, tasks)));
+    });
+}
+
+pub fn google_create_event(link: &Link, pending_id: String, title: String, day: Date, minutes: Option<i64>) {
+    let link = link.clone();
+    thread("google-event", move || {
+        link.send(Msg::GoogleEventCreated(pending_id, os::google::create_event(&title, day, minutes)));
+    });
+}
+
+pub fn google_delete_event(link: &Link, event_id: String) {
+    let link = link.clone();
+    thread("google-event-del", move || {
+        if let Err(e) = os::google::delete_event(&event_id) {
+            link.send(Msg::GoogleFailed(e));
+        }
+    });
+}
+
+pub fn google_create_task(link: &Link, pending_id: String, title: String, day: Date) {
+    let link = link.clone();
+    thread("google-task", move || {
+        link.send(Msg::GoogleTaskCreated(pending_id, os::google::create_task(&title, day)));
+    });
+}
+
+pub fn google_set_task_done(link: &Link, task_id: String, done: bool) {
+    let link = link.clone();
+    thread("google-task-done", move || {
+        if let Err(e) = os::google::set_task_done(&task_id, done) {
+            link.send(Msg::GoogleFailed(e));
+        }
+    });
+}
+
+pub fn google_delete_task(link: &Link, task_id: String) {
+    let link = link.clone();
+    thread("google-task-del", move || {
+        if let Err(e) = os::google::delete_task(&task_id) {
+            link.send(Msg::GoogleFailed(e));
         }
     });
 }

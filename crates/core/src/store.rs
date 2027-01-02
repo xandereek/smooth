@@ -235,12 +235,21 @@ impl KeptTimer {
     }
 }
 
+fn is_zero(n: &u8) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Todo {
     pub text: String,
     #[serde(default)]
     pub done: bool,
     pub day: Date,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_id: Option<String>,
+    /// Nesting level for subtasks (0 = top-level, 1+ = subtask).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub depth: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -376,7 +385,7 @@ mod tests {
         std::fs::write(&p, "{oops").unwrap();
         let v: Vec<Todo> = load(&p);
         assert!(v.is_empty() && p.with_extension("bad").exists());
-        save(&p, &vec![Todo { text: "x".into(), done: true, day: Date::new(2026, 1, 2) }]).unwrap();
+        save(&p, &vec![Todo { text: "x".into(), done: true, day: Date::new(2026, 1, 2), google_id: None, depth: 0 }]).unwrap();
         assert_eq!(load::<Vec<Todo>>(&p).len(), 1);
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(p.with_extension("bad"));

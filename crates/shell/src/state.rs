@@ -207,6 +207,8 @@ pub enum Field {
     Town,
     Github,
     Calendar,
+    GoogleClientId,
+    GoogleClientSecret,
     /// A file or address with limits.
     Limits,
     Name,
@@ -378,7 +380,10 @@ pub enum Act {
     Day(Date),
     Forecast(usize),
     Month,
-    EventDelete(usize),
+    EventDelete(EventRef),
+    GoogleConnect,
+    GoogleSync,
+    GoogleDisconnect,
     Field(Field),
     Submit(Field),
     Slide(Slide),
@@ -635,8 +640,15 @@ pub enum Pill {
     Idle,
 }
 
-/// Start, end, title, place, number of an own event, address of its video call.
-pub type Entry = (i64, i64, String, String, Option<usize>, Option<String>);
+/// Which deletable event a row in the day's agenda points to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EventRef {
+    Own(usize),
+    Google(String),
+}
+
+/// Start, end, title, place, deletable reference of an own or Google event, address of its video call.
+pub type Entry = (i64, i64, String, String, Option<EventRef>, Option<String>);
 
 /// A tray icon on the pointer. The settings change when it is let go.
 pub struct TrayDrag {
@@ -811,6 +823,10 @@ pub struct State {
     pub forecast: usize,
     pub towns: Vec<Town>,
     pub events: Vec<Event>,
+    pub google_events: Vec<smooth_core::google::GoogleEvent>,
+    pub google_account: Option<String>,
+    pub google_busy: bool,
+    pub google_error: Option<String>,
     pub own: Vec<OwnEvent>,
     pub todos: Vec<Todo>,
     pub stash: Stash,
@@ -1056,6 +1072,10 @@ impl State {
             forecast: 0,
             towns: vec![],
             events: vec![],
+            google_events: vec![],
+            google_account: None,
+            google_busy: false,
+            google_error: None,
             own: vec![],
             todos: vec![],
             stash: Default::default(),
@@ -1173,7 +1193,7 @@ impl State {
     }
     /// Whether dots stand for what is typed here.
     pub fn masked(&self, f: Field) -> bool {
-        f == Field::WifiPassword && !self.wifi_show
+        (f == Field::WifiPassword && !self.wifi_show) || f == Field::GoogleClientSecret
     }
     /// The time at `secs` as the bar shows it.
     pub fn bar_clock(&self, secs: i64) -> String {
@@ -1725,33 +1745,47 @@ impl State {
     pub fn alerts(&self, monitor: isize) -> bool {
         !self.blinking.is_empty() || self.tasks_on(monitor).iter().any(|t| self.alert(t))
     }
-    /// The first event starting within the hour, own ones included.
+    pub fn google_calendar_active(&self) -> bool {
+        self.google_account.is_some() && self.cfg.feeds.google_calendar
+    }
+    pub fn google_tasks_active(&self) -> bool {
+        self.google_account.is_some() && self.cfg.feeds.google_tasks
+    }
+    /// The first event starting within the hour, own and Google Calendar ones included.
     fn next_event(&self) -> Option<(i64, &str)> {
-        let events = self.events.iter().filter(|e| !e.all_day).map(|e| (e.start, e.title.as_str()));
+        let events = self.events.iter().chain(self.google_events.iter().map(|g| &g.event)).filter(|e| !e.all_day).map(|e| (e.start, e.title.as_str()));
         // Without a time they are kept at midnight.
         let own = self.own.iter().filter(|e| minutes(e.start) != 0).map(|e| (e.start, e.title.as_str()));
         events.chain(own).filter(|e| (self.now - 300..=self.now + 3600).contains(&e.0)).min_by_key(|e| e.0)
     }
     /// The address of the video call that starts then, once it is time to go there.
     pub fn call(&self, start: i64) -> Option<&String> {
-        self.events.iter().filter(|e| e.start == start && start - self.now <= 600).find_map(|e| e.link.as_ref())
+        self.events.iter().chain(self.google_events.iter().map(|g| &g.event)).filter(|e| e.start == start && start - self.now <= 600).find_map(|e| e.link.as_ref())
     }
-    /// What there is on one day: events of the calendars, and own ones with their numbers.
-    fn planned(&self, day: Date) -> (impl Iterator<Item = &Event>, impl Iterator<Item = (usize, &OwnEvent)>) {
+    /// What there is on one day: events of the calendars, Google Calendar events, and own ones with their numbers.
+    fn planned(&self, day: Date) -> (impl Iterator<Item = &Event>, impl Iterator<Item = &smooth_core::google::GoogleEvent>, impl Iterator<Item = (usize, &OwnEvent)>) {
         let (a, b) = (day.at(0), day.add(1).at(0));
-        (self.events.iter().filter(move |e| e.start < b && e.end.max(e.start + 1) > a), self.own.iter().enumerate().filter(move |(_, e)| e.start >= a && e.start < b))
+        (
+            self.events.iter().filter(move |e| e.start < b && e.end.max(e.start + 1) > a),
+            self.google_events.iter().filter(move |g| g.event.start < b && g.event.end.max(g.event.start + 1) > a),
+            self.own.iter().enumerate().filter(move |(_, e)| e.start >= a && e.start < b),
+        )
     }
     /// How many that are, for the dots under a day. More than `most` are not counted.
     pub fn count(&self, day: Date, most: usize) -> usize {
-        let (events, own) = self.planned(day);
-        events.map(drop).chain(own.map(drop)).take(most).count()
+        let (events, google, own) = self.planned(day);
+        events.map(drop).chain(google.map(drop)).chain(own.map(drop)).take(most).count()
     }
-    /// Events of one day, own ones included, in order.
+    /// Events of one day, own and Google Calendar ones included, in order.
     pub fn agenda(&self, day: Date) -> Vec<Entry> {
         let (a, b) = (day.at(0), day.add(1).at(0));
-        let (events, own) = self.planned(day);
+        let (events, google, own) = self.planned(day);
         let mut v: Vec<_> = events.map(|e| (if e.all_day { a } else { e.start }, if e.all_day { b } else { e.end }, e.title.clone(), e.place.clone(), None, e.link.clone())).collect();
-        v.extend(own.map(|(i, e)| (e.start, e.start, e.title.clone(), String::new(), Some(i), None)));
+        v.extend(google.map(|g| {
+            let e = &g.event;
+            (if e.all_day { a } else { e.start }, if e.all_day { b } else { e.end }, e.title.clone(), e.place.clone(), Some(EventRef::Google(g.id.clone())), e.link.clone())
+        }));
+        v.extend(own.map(|(i, e)| (e.start, e.start, e.title.clone(), String::new(), Some(EventRef::Own(i)), None)));
         v.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
         v
     }
@@ -2222,6 +2256,22 @@ pub mod tests {
         st.now = d.at(23 * 60 + 30);
         st.own = vec![own("Birthday", d.add(1).at(0))];
         assert_eq!(st.next_event(), None);
+    }
+    #[test]
+    fn google_events_join_agenda_count_next_and_call() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let d = Date::new(2026, 12, 24);
+        st.now = d.at(14 * 60 + 55);
+        st.google_events = vec![smooth_core::google::GoogleEvent {
+            id: "g123".into(),
+            event: Event { title: "Sync".into(), place: "Meet".into(), start: d.at(15 * 60), end: d.at(15 * 60 + 30), all_day: false, link: Some("https://meet.google.com/abc-defg-hij".into()) },
+        }];
+        assert_eq!(st.count(d, 3), 1);
+        let agenda = st.agenda(d);
+        assert_eq!(agenda.len(), 1);
+        assert_eq!(agenda[0].4, Some(EventRef::Google("g123".into())));
+        assert_eq!(st.next_event(), Some((d.at(15 * 60), "Sync")));
+        assert_eq!(st.call(d.at(15 * 60)).map(String::as_str), Some("https://meet.google.com/abc-defg-hij"));
     }
     #[test]
     fn the_panel_opens_with_what_was_chosen() {

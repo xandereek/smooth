@@ -817,17 +817,27 @@ pub fn body(ui: &mut Ui) {
                 let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
                 let s = ui.spot(hit, &t.text, 10.0, Act::TodoDone(i));
                 s.role = Role::Toggle(t.done);
-                r.cut_left(8.0);
-                let b = r.cut_left(20.0).center(18.0, 18.0);
+                let indent = (t.depth.min(3) as f32) * 20.0;
+                r.cut_left(8.0 + indent);
+                let box_sz = if t.depth > 0 { 15.0 } else { 18.0 };
+                let b = r.cut_left(20.0).center(box_sz, box_sz);
                 if t.done {
-                    ui.p.fill(b, 6.0, c.accent);
-                    ui.p.icon(g::CHECK, b, 11.0, c.on_accent);
+                    ui.p.fill(b, if t.depth > 0 { 5.0 } else { 6.0 }, c.accent);
+                    ui.p.icon(g::CHECK, b, if t.depth > 0 { 9.5 } else { 11.0 }, c.on_accent);
                 } else {
-                    ui.p.stroke(b, 6.0, 1.6, c.faint);
+                    ui.p.stroke(b, if t.depth > 0 { 5.0 } else { 6.0 }, 1.5, c.faint);
                 }
-                r.cut_left(10.0);
+                r.cut_left(if t.depth > 0 { 8.0 } else { 10.0 });
                 ui.icon_button(r.cut_right(30.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::TodoDelete(i));
-                ui.text(&t.text, r, 13.0, 400, if t.done { c.faint } else { c.text });
+                let size = if t.depth > 0 { 12.5 } else { 13.0 };
+                let color = if t.done {
+                    c.faint
+                } else if t.depth > 0 {
+                    c.dim
+                } else {
+                    c.text
+                };
+                ui.text(&t.text, r, size, 400, color);
             }
         }
         Tab::Lyrics => {
@@ -968,7 +978,7 @@ pub fn day(ui: &mut Ui) {
         .map(|(start, end, _, _, own, _)| match part(*start, *end, st.day) {
             Part::Whole => (true, tr("All day").into()),
             // One of your own without a time is kept at midnight.
-            Part::From(0) if own.is_some() => (true, tr("All day").into()),
+            Part::From(0) if matches!(own, Some(EventRef::Own(_))) => (true, tr("All day").into()),
             Part::From(m) => (false, st.clock(m)),
             Part::Until(m) => (false, format!("– {}", st.clock(m))),
         })
@@ -984,7 +994,7 @@ pub fn day(ui: &mut Ui) {
         r.cut_left(20.0);
         ui.text(when, r.cut_left(wide), 12.5, 600, c.dim);
         if let Some(k) = own {
-            ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::EventDelete(*k));
+            ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::EventDelete(k.clone()));
         }
         if let Some(link) = link.as_ref().filter(|_| !past) {
             let w = ui.p.measure(tr("Join"), 12.5, 600) + 22.0;

@@ -151,6 +151,7 @@ pub enum Tick {
     Devices,
     Weather,
     Calendars,
+    Google,
     Github,
     Limits,
     Agents,
@@ -460,8 +461,12 @@ pub struct App {
     pub taking: Option<crate::clips::Taking>,
     /// Bring what is selected into view after the next painting.
     pub reveal: bool,
-    /// One of our own events that was just written down, to scroll to.
-    pub written: Option<usize>,
+    /// One of our own or Google events that was just written down, to scroll to.
+    pub written: Option<EventRef>,
+    /// Counter for optimistic pending Google Calendar / Tasks item IDs.
+    google_seq: u64,
+    /// When Google Calendar / Tasks last synced successfully.
+    google_synced: Option<Instant>,
     apps_at: Option<Instant>,
     /// How long to wait before each further look at them, the next one last.
     apps_again: Vec<u64>,
@@ -529,6 +534,7 @@ impl App {
         st.user = util::user_name();
         st.todos = store::load(&file(TODOS));
         st.own = store::load(&file(OWN));
+        st.google_account = os::google::connected_account();
         st.stash.most = Some(st.cfg.feeds.remember);
         st.screen = store::load(&file(SCREEN));
         st.habits = store::load(&file(HABITS));
@@ -660,6 +666,8 @@ impl App {
             taking: None,
             reveal: false,
             written: None,
+            google_seq: 0,
+            google_synced: None,
             apps_at: None,
             apps_again: vec![],
             config_at,
@@ -704,6 +712,11 @@ impl App {
         for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             self.at(t, now);
         }
+        if self.st.google_account.is_some() {
+            self.at(Tick::Google, now);
+        }
+        // Trim initial startup working set (app scan, icon preload, wallpaper decode) once settled.
+        self.after(Tick::Trim, 15_000);
         self.look_at_keyboard();
         self.look_for_drives();
         self.arrived();
@@ -892,7 +905,7 @@ impl App {
                 });
             }
         }
-        if let Some(i) = self.written.take().and_then(|k| self.st.agenda(self.st.day).iter().position(|e| e.4 == Some(k))) {
+        if let Some(i) = self.written.take().and_then(|k| self.st.agenda(self.st.day).iter().position(|e| e.4.as_ref() == Some(&k))) {
             if let Some((n, slot)) = self.front() {
                 let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
                     let what = s.what.clone();
@@ -903,7 +916,11 @@ impl App {
         self.check_focus();
         self.demand();
         self.aim();
-        crate::uia::publish(self);
+        // Skip rebuilding the full UI Automation tree on high-frequency cosmetic ticks when no UIA client is listening.
+        const COSMETIC: u32 = topic::CLOCK | topic::SECOND | topic::MEDIA | topic::TIMER | topic::STATS;
+        if crate::uia::active() || (dirty & !COSMETIC) != 0 {
+            crate::uia::publish(self);
+        }
     }
 
     /// Load what the first pages of Start show, so that they are there when it opens.
@@ -1277,6 +1294,15 @@ impl App {
                     self.after(Tick::Calendars, 30 * 60_000);
                 }
             }
+            Tick::Google => {
+                if self.st.google_account.is_some() {
+                    let (cal, tasks) = (self.st.cfg.feeds.google_calendar, self.st.cfg.feeds.google_tasks);
+                    if cal || tasks {
+                        jobs::google_sync(&self.link, cal, tasks);
+                        self.after(Tick::Google, 10 * 60_000);
+                    }
+                }
+            }
             Tick::Github => {
                 if !self.st.cfg.feeds.github.is_empty() {
                     jobs::github(&self.link, &self.st.cfg.feeds.github);
@@ -1333,6 +1359,12 @@ impl App {
                 if self.shown.panel.is_none() {
                     self.thin_out();
                     self.gfx.trim();
+                    for s in &self.screens {
+                        s.trim_liquid();
+                    }
+                    if self.liquid_glass() && !self.wallpaper_glass() && self.screens.iter().all(Overlay::shows_desktop) {
+                        self.raw_walls.clear();
+                    }
                     util::give_back();
                 }
             }
@@ -1433,6 +1465,9 @@ impl App {
                 self.after(Tick::Minute, 0);
                 for t in [Tick::Weather, Tick::Calendars, Tick::Github] {
                     self.later(t, 8000);
+                }
+                if self.st.google_account.is_some() {
+                    self.later(Tick::Google, 8000);
                 }
                 let _ = self.to.net.send(net::Cmd::Refresh);
                 self.device_came(3000);
@@ -2155,6 +2190,7 @@ impl App {
             Msg::Weather(turn, _) if !jobs::WEATHER.counts(turn) => {}
             Msg::Towns(turn, _) | Msg::Here(turn, _) if !jobs::TOWNS.counts(turn) => {}
             Msg::Events(turn, _) if !jobs::CALENDARS.counts(turn) => {}
+            Msg::GoogleSynced(turn, _) if !jobs::GOOGLE.counts(turn) => {}
             Msg::Github(turn, _) if !jobs::GITHUB.counts(turn) => {}
             Msg::Weather(_, w) => match w {
                 Some(w) => {
@@ -2176,6 +2212,118 @@ impl App {
             Msg::Events(_, v) => {
                 st.events = v;
                 self.dirty |= topic::AGENDA;
+            }
+            Msg::GoogleSignedIn(res) => {
+                st.google_busy = false;
+                st.drafts.remove(&Field::GoogleClientSecret);
+                match res {
+                    Ok(email) => {
+                        st.google_account = Some(email.clone());
+                        st.google_error = None;
+                        self.say("Google connected", &email);
+                        self.later(Tick::Google, 0);
+                    }
+                    Err(e) => {
+                        st.google_error = Some(e.clone());
+                        self.say("Google sign-in failed", &e);
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Msg::GoogleSynced(_, res) => {
+                st.google_busy = false;
+                match res {
+                    Ok(data) => {
+                        st.google_error = None;
+                        self.google_synced = Some(Instant::now());
+                        if let Some(email) = data.email {
+                            st.google_account = Some(email);
+                        }
+                        if let Some(mut events) = data.events {
+                            // Keep any optimistic in-flight events whose creation request hasn't returned yet.
+                            events.extend(st.google_events.iter().filter(|g| g.id.starts_with("pending:")).cloned());
+                            events.sort_by_key(|g| g.event.start);
+                            st.google_events = events;
+                            self.dirty |= topic::AGENDA;
+                        }
+                        if let Some(todos) = data.todos {
+                            let merged = smooth_core::google::merge_todos(&st.todos, todos);
+                            if merged != st.todos {
+                                st.todos = merged;
+                                self.unsaved.todos = true;
+                                self.after(Tick::Save, 500);
+                                self.dirty |= topic::LISTS;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        st.google_error = Some(e);
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Msg::GoogleEventCreated(pending, res) => match res {
+                Ok(ev) => {
+                    if let Some(slot) = st.google_events.iter_mut().find(|g| g.id == pending) {
+                        *slot = ev;
+                        st.google_events.sort_by_key(|g| g.event.start);
+                        self.dirty |= topic::AGENDA;
+                    } else {
+                        // User deleted the optimistic event while the create request was in flight.
+                        jobs::google_delete_event(&self.link, ev.id);
+                    }
+                }
+                Err(e) => {
+                    // Keep the event locally so nothing the user typed is lost while offline.
+                    let saved_locally = if let Some(pos) = st.google_events.iter().position(|g| g.id == pending) {
+                        let g = st.google_events.remove(pos);
+                        st.own.push(smooth_core::store::OwnEvent { title: g.event.title, start: g.event.start });
+                        true
+                    } else {
+                        false
+                    };
+                    st.google_error = Some(e.clone());
+                    if saved_locally {
+                        self.unsaved.own = true;
+                        self.after(Tick::Save, 500);
+                    }
+                    self.say("Saved locally (Google offline)", &e);
+                    self.dirty |= topic::AGENDA | topic::VIEW;
+                }
+            },
+            Msg::GoogleTaskCreated(pending, res) => match res {
+                Ok(task) => {
+                    let remote_id = task.google_id.clone();
+                    if let Some(slot) = st.todos.iter_mut().find(|t| t.google_id.as_deref() == Some(pending.as_str())) {
+                        let done_while_pending = slot.done;
+                        slot.google_id = remote_id.clone();
+                        if done_while_pending {
+                            if let Some(id) = remote_id {
+                                jobs::google_set_task_done(&self.link, id, true);
+                            }
+                        }
+                        self.unsaved.todos = true;
+                        self.after(Tick::Save, 500);
+                        self.dirty |= topic::LISTS;
+                    } else if let Some(id) = remote_id {
+                        // User deleted the optimistic task while the create request was in flight.
+                        jobs::google_delete_task(&self.link, id);
+                    }
+                }
+                Err(e) => {
+                    // Clear pending google_id so it remains a local to-do.
+                    if let Some(slot) = st.todos.iter_mut().find(|t| t.google_id.as_deref() == Some(pending.as_str())) {
+                        slot.google_id = None;
+                    }
+                    st.google_error = Some(e);
+                    self.unsaved.todos = true;
+                    self.after(Tick::Save, 500);
+                    self.dirty |= topic::LISTS | topic::VIEW;
+                }
+            },
+            Msg::GoogleFailed(e) => {
+                st.google_error = Some(e);
+                self.dirty |= topic::VIEW;
             }
             Msg::Github(_, v) => {
                 if st.github != v {
@@ -2921,6 +3069,7 @@ impl App {
             let large = || wins::fullscreen(front).is_some() || scaled.contains(&wins::monitor_of(front));
             self.xbox || known && large() || wins::game_running()
         };
+        keys::IN_GAME.store(front_is_game, Relaxed);
         let front_is_shell_overlay = self.game && !front_is_game && wins::shell_overlay(front);
         let game = step_aside_game(self.st.cfg.games.step_aside, self.game, !covered.is_empty(), front_is_game, front_is_shell_overlay);
         let changed = game != self.game;
@@ -3270,6 +3419,9 @@ impl App {
                 self.st.day = self.st.today();
                 self.st.unfolded = None;
                 self.st.now = util::local_now();
+                if self.st.google_account.is_some() && self.google_synced.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
+                    self.after(Tick::Google, 0);
+                }
             }
             What::Quick(q) => {
                 let _ = self.to.power.send(power::Pick::Refresh);
@@ -3308,7 +3460,13 @@ impl App {
             What::Settings(_) => {
                 self.st.drafts.remove(&Field::Find);
                 let c = &self.st.cfg;
-                for (f, t) in [(Field::Name, &c.general.name), (Field::Words, &c.pill.words), (Field::Engine, &c.search.own), (Field::Github, &c.feeds.github)] {
+                for (f, t) in [
+                    (Field::Name, &c.general.name),
+                    (Field::Words, &c.pill.words),
+                    (Field::Engine, &c.search.own),
+                    (Field::Github, &c.feeds.github),
+                    (Field::GoogleClientId, &c.feeds.google_client_id),
+                ] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
                 jobs::autostart(&self.link, false);
@@ -3398,6 +3556,7 @@ impl App {
         (self.st.wifi_ask, self.st.wifi_open, self.st.wifi_forget) = (None, None, None);
         self.st.wifi_show = false;
         self.st.drafts.remove(&Field::WifiPassword);
+        self.st.drafts.remove(&Field::GoogleClientSecret);
     }
     pub fn close_submenu(&mut self) {
         if self.shown.submenu.take().is_some() {
@@ -3967,7 +4126,7 @@ impl App {
         if before == 0 || self.shared() {
             return;
         }
-        let events = st.events.iter().filter(|e| !e.all_day).map(|e| (e.start, &e.title, e.place.as_str(), &e.link));
+        let events = st.events.iter().chain(st.google_events.iter().map(|g| &g.event)).filter(|e| !e.all_day).map(|e| (e.start, &e.title, e.place.as_str(), &e.link));
         // Without a time they are kept at midnight.
         let own = st.own.iter().filter(|e| smooth_core::date::minutes(e.start) != 0).map(|e| (e.start, &e.title, "", &None));
         let due = events.chain(own).filter(|e| smooth_core::date::soon(e.0, before, last, st.now)).min_by_key(|e| e.0);
@@ -4091,6 +4250,22 @@ impl App {
             self.st.events.clear();
             jobs::CALENDARS.next();
             self.later(Tick::Calendars, 0);
+        }
+        if (was.feeds.google_calendar, was.feeds.google_tasks) != (now.feeds.google_calendar, now.feeds.google_tasks) {
+            if !now.feeds.google_calendar {
+                self.st.google_events.clear();
+                self.dirty |= topic::AGENDA;
+            }
+            if !now.feeds.google_tasks {
+                self.st.todos.retain(|t| t.google_id.is_none());
+                self.unsaved.todos = true;
+                self.after(Tick::Save, 500);
+                self.dirty |= topic::LISTS;
+            }
+            if self.st.google_account.is_some() {
+                jobs::GOOGLE.next();
+                self.later(Tick::Google, 0);
+            }
         }
         if now.reads_notifications() != self.to.notes.is_some() {
             self.to.notes(notify::Cmd::Stop);
@@ -4267,6 +4442,11 @@ impl App {
     }
 
     // For the parts of the program that live in other files.
+
+    pub fn next_google_pending(&mut self) -> String {
+        self.google_seq = self.google_seq.wrapping_add(1);
+        format!("pending:{}", self.google_seq)
+    }
 
     pub fn link_host(&self) -> isize {
         self.host

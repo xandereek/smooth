@@ -1292,6 +1292,13 @@ pub struct Games {
 pub struct Feeds {
     pub github: String,
     pub calendars: Vec<String>,
+    /// OAuth 2.0 Desktop Client ID for optional 2-way Google Calendar + Tasks sync (tokens are DPAPI-sealed separately).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub google_client_id: String,
+    /// Sync primary Google Calendar events when a Google account is connected.
+    pub google_calendar: bool,
+    /// Sync default Google Tasks list when a Google account is connected.
+    pub google_tasks: bool,
     pub clipboard: bool,
     /// Leave out what looks like a key, a token or a private key.
     pub skip_secrets: bool,
@@ -1589,7 +1596,17 @@ impl Default for Alerts {
 }
 impl Default for Feeds {
     fn default() -> Self {
-        Self { github: String::new(), calendars: vec![], clipboard: true, skip_secrets: true, forget_days: 0, remember: Stash::OTHERS }
+        Self {
+            github: String::new(),
+            calendars: vec![],
+            google_client_id: String::new(),
+            google_calendar: true,
+            google_tasks: true,
+            clipboard: true,
+            skip_secrets: true,
+            forget_days: 0,
+            remember: Stash::OTHERS,
+        }
     }
 }
 

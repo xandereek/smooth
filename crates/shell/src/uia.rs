@@ -68,6 +68,12 @@ thread_local! {
     static SNAPS: RefCell<HashMap<isize, Rc<Snap>>> = RefCell::default();
     /// What was chosen in a list last time, so that a change is said once.
     static CHOSEN: RefCell<String> = RefCell::default();
+    /// Set once an accessibility or automation client queries `WM_GETOBJECT` on one of our windows.
+    static WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Whether any screen reader or UI Automation tool is listening or has queried our windows.
+pub fn active() -> bool {
+    listening() || WANTED.get()
 }
 fn snap(win: isize) -> Rc<Snap> {
     SNAPS.with_borrow(|s| s.get(&win).cloned().unwrap_or_default())
@@ -146,8 +152,8 @@ pub fn publish(a: &App) {
                     role: Some(spot.role),
                     r: px(r.offset(f.rect.x, f.rect.y)),
                     value: spot.value,
-                    text: field.map(|x| if x == Field::WifiPassword { String::new() } else { a.st.draft(x).to_string() }),
-                    secret: field == Some(Field::WifiPassword),
+                    text: field.map(|x| if matches!(x, Field::WifiPassword | Field::GoogleClientSecret) { String::new() } else { a.st.draft(x).to_string() }),
+                    secret: matches!(field, Some(Field::WifiPassword | Field::GoogleClientSecret)),
                     hidden,
                 });
             }
@@ -212,6 +218,7 @@ pub fn answer(h: HWND, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
     if l.0 as i32 != UiaRootObjectId || !SNAPS.with_borrow(|s| s.contains_key(&win)) {
         return None;
     }
+    WANTED.set(true);
     let root: IRawElementProviderSimple = Root { win }.into();
     Some(unsafe { UiaReturnRawElementProvider(h, w, l, &root) })
 }

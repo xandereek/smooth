@@ -19,6 +19,7 @@ pub mod edit;
 pub mod feeds;
 pub mod finger;
 pub mod flow;
+pub mod google;
 pub mod gpu;
 pub mod habits;
 pub mod hush;

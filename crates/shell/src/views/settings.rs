@@ -658,7 +658,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "switcher.this_screen",
         ],
         Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
-        Page::Feeds => &["weather.units", "weather.air"],
+        Page::Feeds => &["weather.units", "weather.air", "feeds.google_calendar", "feeds.google_tasks"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.remember"],
     }
 }
@@ -1724,6 +1724,27 @@ fn feeds(l: &mut List) {
     }
     l.field(tr("Add a calendar"), tr("Private .ics address from Google, Outlook or Apple"), Field::Calendar, "https://… or C:\\…ics");
     l.note(tr("Holidays come the same way: from the .ics address of a calendar with those of your country."));
+    l.section("Google Calendar & Tasks");
+    if let Some(email) = &st.google_account {
+        let status = if st.google_busy { "Syncing…" } else { "2-way sync every 10 minutes (tokens sealed with Windows DPAPI)" };
+        l.button(email, status, if st.google_busy { "Syncing…" } else { "Sync now" }, Act::GoogleSync);
+        l.toggle("Sync Google Calendar", "Show Google events in Home and create events from “Add to today”", cfg.feeds.google_calendar, |c| c.feeds.google_calendar ^= true);
+        l.toggle("Sync Google Tasks", "Sync Home’s To do tab and Start’s “todo” command with Google Tasks", cfg.feeds.google_tasks, |c| c.feeds.google_tasks ^= true);
+        l.button("Google account", "Removes the sealed OAuth token from this PC", "Disconnect", Act::GoogleDisconnect);
+    } else {
+        l.field("Google OAuth Client ID", "Desktop app Client ID from Google Cloud Console", Field::GoogleClientId, "….apps.googleusercontent.com");
+        l.field("Client secret (optional)", "Only if your Desktop OAuth client requires one (never saved in config.toml)", Field::GoogleClientSecret, "GOCSPX-…");
+        l.button(
+            "Connect Google account",
+            if st.google_busy { "Waiting for sign-in in your browser…" } else { "Opens your browser to grant Calendar & Tasks access" },
+            if st.google_busy { "Waiting…" } else { "Connect" },
+            Act::GoogleConnect,
+        );
+        l.note("Enable Google Calendar API and Google Tasks API in Google Cloud Console, create an OAuth Desktop app client, paste the Client ID above, and click Connect.");
+    }
+    if let Some(err) = &st.google_error {
+        l.note(&format!("Google sync error: {err}"));
+    }
     l.section(tr("Accounts"));
     l.field("GitHub", tr("Shows public contributions of this user"), Field::Github, tr("User name"));
 }
@@ -1857,6 +1878,7 @@ mod tests {
             "weather.town",
             "feeds.github",
             "feeds.calendars",
+            "feeds.google_client_id",
             "feeds.forget_days",
             "ai.sources",
             "ai.accounts",

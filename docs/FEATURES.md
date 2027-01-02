@@ -88,9 +88,24 @@ Supports `to`, `in`, `->`, `=>`, `as`, or `=`:
 
 ---
 
-## 4. Back Burner / Future Ideas
+## 4. Two-Way Google Calendar & Google Tasks (*Settings → Weather and accounts*)
 
-- **Google Calendar & Google Tasks two-way sync:** OAuth 2.0 (PKCE + local loopback sign-in, DPAPI-encrypted refresh token in `vault`) so Home panel events and to-dos sync live with Google Calendar & Google Tasks (using user-provided Google Cloud Desktop Client ID/Secret in *Settings → Weather and accounts*).
+Smooth integrates 2-way **Google Calendar** and **Google Tasks** directly into the Home panel with zero new dependencies and zero background overhead when disconnected:
+
+- **Google Calendar:** events from your primary calendar merge into Home's Calendar, day dots, meeting **Join** buttons (Google Meet / Zoom / Teams), reminders, and the pill's "next event" indicator. Typing into **"Add to today: lunch 13:00"** creates a real Google Calendar event (timed or all-day), and clicking **×** deletes it on Google Calendar too. If offline, events are saved locally so nothing is lost.
+- **Google Tasks:** syncs your default Google Tasks list into Home's **To do** tab and Start's `todo <text>` command. Adding, checking off, or deleting a task updates Google Tasks immediately (local-only tasks stay untouched).
+- **Security & privacy:** uses OAuth 2.0 PKCE loopback (`127.0.0.1` ephemeral port open only during sign-in), requests only `calendar.events` and `tasks` scopes, seals tokens on disk with Windows **DPAPI** (`%LOCALAPPDATA%\Smooth\google.bin`), and never writes secrets or tokens into `config.toml`.
+- **1-minute setup:**
+  1. In [Google Cloud Console](https://console.cloud.google.com/), create a project and enable **Google Calendar API** and **Google Tasks API**.
+  2. Under *APIs & Services → OAuth consent screen*, add your Google email as a **Test user**.
+  3. Under *APIs & Services → Credentials → Create Credentials → OAuth client ID*, choose **Desktop app**.
+  4. Paste the **Client ID** (and **Client secret** if Google shows one) into *Settings → Weather and accounts → Google Calendar & Tasks* and click **Connect**.
+
+---
+
+## 5. Back Burner / Future Ideas
+
+- **Google Messages & WhatsApp quick-reply / drawer:** native quick-reply for incoming messages (via Windows notification inline replies) and an optional on-demand WebView2 messaging drawer.
 - **One-click "Screen-share safe" tile in Quick Settings:** quick toggle between *Live windows* and *Wallpaper* Liquid Glass before sharing screen on DXGI-only apps.
 - **Liquid Glass tuning sliders:** expose refraction strength, corner prism intensity, and clarity presets (*Crystal* / *Balanced* / *Smoked*) in *Settings → Appearance*.
 - **Interactive scrub bar in floating media controls pill** + optional subtle album-art rim glow.

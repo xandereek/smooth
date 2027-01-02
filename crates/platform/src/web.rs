@@ -40,11 +40,30 @@ fn status(code: u32) -> HRESULT {
 }
 
 /// What is longer than `limit` bytes is an error: a part of it could be taken for the whole. `so_far` hears how many there are.
-pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+pub fn fetch(url: &str, limit: usize, so_far: impl FnMut(usize)) -> Result<Vec<u8>> {
+    let resp = send("GET", url, &[], None, limit, so_far)?;
+    if resp.status != 200 {
+        return Err(Error::new(status(resp.status), format!("HTTP {}", resp.status)));
+    }
+    Ok(resp.body)
+}
+
+/// An HTTPS response, including non-200 status codes so callers can inspect API errors or retry auth.
+pub struct Response {
+    pub status: u32,
+    pub body: Vec<u8>,
+}
+
+/// Send an HTTPS request with optional headers and body. Non-HTTPS URLs are always rejected.
+pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, limit: usize) -> Result<Response> {
+    send(method, url, headers, body, limit, |_| {})
+}
+
+fn send(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, limit: usize, mut so_far: impl FnMut(usize)) -> Result<Response> {
     unsafe {
         let wide: Vec<u16> = url.encode_utf16().collect();
         // A length of 0 tells WinHTTP to look for a terminating NUL, which wide does not have.
-        if wide.is_empty() {
+        if wide.is_empty() || method.is_empty() {
             return Err(E_INVALIDARG.into());
         }
         let mut u = URL_COMPONENTS { dwStructSize: size_of::<URL_COMPONENTS>() as u32, dwHostNameLength: u32::MAX, dwUrlPathLength: u32::MAX, ..Default::default() };
@@ -58,18 +77,26 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
         let after = u.lpszHostName.0.offset_from(wide.as_ptr()) as usize + u.dwHostNameLength as usize;
         let path = HSTRING::from_wide(&request_path(&wide[after..]));
         let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
+        let verb = HSTRING::from(method);
         let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
         WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
         // No compression: with it, reading fails on some machines, and the documents are small.
         let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
-        let r = Handle::new(WinHttpOpenRequest(c.0, w!("GET"), &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
-        WinHttpSendRequest(r.0, None, None, 0, 0, 0)?;
+        let r = Handle::new(WinHttpOpenRequest(c.0, &verb, &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
+        for (name, value) in headers {
+            if !name.is_empty() && !name.contains(['\r', '\n']) && !value.contains(['\r', '\n']) {
+                let line: Vec<u16> = format!("{name}: {value}\r\n").encode_utf16().collect();
+                WinHttpAddRequestHeaders(r.0, &line, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)?;
+            }
+        }
+        let (ptr, len) = match body {
+            Some(b) if !b.is_empty() => (Some(b.as_ptr() as *const c_void), u32::try_from(b.len()).map_err(|_| Error::from(ERROR_FILE_TOO_LARGE))?),
+            _ => (None, 0),
+        };
+        WinHttpSendRequest(r.0, None, ptr, len, len, 0)?;
         WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
         let (mut code, mut n) = (0u32, 4u32);
         WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, None, Some(&mut code as *mut _ as _), &mut n, std::ptr::null_mut())?;
-        if code != 200 {
-            return Err(Error::new(status(code), format!("HTTP {code}")));
-        }
         let mut out = vec![];
         let mut b = [0u8; 16384];
         loop {
@@ -84,7 +111,7 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
             out.extend_from_slice(&b[..n as usize]);
             so_far(out.len());
         }
-        Ok(out)
+        Ok(Response { status: code, body: out })
     }
 }
 
@@ -126,5 +153,7 @@ mod tests {
     fn only_https_is_fetched() {
         assert!(fetch("http://example.com/a", 10, |_| {}).is_err());
         assert!(fetch("", 10, |_| {}).is_err());
+        assert!(request("POST", "http://example.com/a", &[], Some(b"{}"), 10).is_err());
+        assert!(request("", "https://example.com/a", &[], None, 10).is_err());
     }
 }

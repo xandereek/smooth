@@ -49,6 +49,8 @@ pub enum Key {
 
 /// Handle standalone Win while leaving Win combinations to Windows.
 pub static WIN_ONLY: AtomicBool = AtomicBool::new(false);
+/// A fullscreen game is currently in front (even if `games.step_aside` is off).
+pub static IN_GAME: AtomicBool = AtomicBool::new(false);
 pub static WIN: AtomicBool = AtomicBool::new(false);
 /// Win alone and Ctrl+Esc open the Start menu of Windows, so they are left to it.
 pub static THEIR_START: AtomicBool = AtomicBool::new(false);
@@ -142,6 +144,7 @@ struct Verdict {
 }
 struct On {
     win_only: bool,
+    in_game: bool,
     win: bool,
     their_start: bool,
     alt_tab: bool,
@@ -417,11 +420,22 @@ const OURS: usize = 0x534d_4f4f;
 
 /// Windows did not take the last key that we slipped in, see `On::deaf`.
 static REFUSED: AtomicBool = AtomicBool::new(false);
+/// Set if Windows' own Start menu opened while a game was in front despite `mask_key()` succeeding
+/// (e.g. an anti-cheat driver silently dropping injected input).
+static FORCE_HIDE_IN_GAME: AtomicBool = AtomicBool::new(false);
+
+/// Called when Windows' Start menu opened although Smooth owns the Win key.
+pub fn note_start_leaked() {
+    REFUSED.store(true, Relaxed);
+    if IN_GAME.load(Relaxed) {
+        FORCE_HIDE_IN_GAME.store(true, Relaxed);
+    }
+}
 
 /// Whether to try out if Windows takes our keys before it sees Win. Other programs see that key too, and some lose the next
-/// letter over it. So only in a game, and outside of one after Windows has refused a key.
+/// letter over it. So only in a game (whether or not step-aside is on), and outside of one after Windows has refused a key.
 fn should_probe_deaf(vk: u16, down: bool, win_held: bool, other_mod_held: bool, on: &On, refused: bool) -> bool {
-    down && matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN) && !win_held && !on.their_start && (on.win_only || on.win && refused && !other_mod_held)
+    down && matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN) && !win_held && !on.their_start && (on.win_only || on.in_game || on.win && refused && !other_mod_held)
 }
 
 /// False if Windows did not take it.
@@ -515,6 +529,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let injected = k.flags.contains(LLKHF_INJECTED);
                 let mut on = On {
                     win_only: WIN_ONLY.load(Relaxed),
+                    in_game: IN_GAME.load(Relaxed),
                     win: WIN.load(Relaxed),
                     their_start: THEIR_START.load(Relaxed),
                     alt_tab: ALT_TAB.load(Relaxed),
@@ -562,7 +577,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 });
                 on.locked = (v == VK_TAB && (on.alt_tab || on.win_tab) || on.above_tab) && down && !on.switching && crate::wins::front_is_locked();
                 // Tried out before it matters: once Windows has seen Win it is too late.
-                on.deaf = probe && !mask_key();
+                on.deaf = (on.in_game && FORCE_HIDE_IN_GAME.load(Relaxed)) || probe && !mask_key();
                 let v = STATE.with_borrow_mut(|(m, _)| m.step(vk, down, &on, k.time, injected));
                 if v.key == Some(Key::Native(VK_S.0, true)) {
                     SNIP.store(GetTickCount64(), Relaxed);
@@ -633,6 +648,7 @@ mod tests {
     use super::*;
     const ALL: On = On {
         win_only: false,
+        in_game: false,
         win: true,
         their_start: false,
         alt_tab: true,
@@ -676,6 +692,14 @@ mod tests {
         let v = run(&mut Machine::default(), &theirs, &[(LWIN, true), (0x41, true), (0x41, false), (LWIN, false)]);
         assert_eq!((v[1].key, v[3].mask, v[3].key), (Some(Key::Quick), true, None));
     }
+    #[test]
+    fn probes_deaf_in_games_even_when_step_aside_is_off() {
+        let in_game = On { in_game: true, ..ALL };
+        assert!(should_probe_deaf(LWIN, true, false, false, &in_game, false));
+        assert!(!should_probe_deaf(LWIN, true, false, false, &ALL, false));
+        assert!(should_probe_deaf(LWIN, true, false, false, &ALL, true));
+    }
+
     #[test]
     fn win_alone_opens_start_and_hides_it_from_windows() {
         let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (LWIN, true), (LWIN, false)]);

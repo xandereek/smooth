@@ -16,6 +16,7 @@ pub mod desks;
 pub mod downloads;
 pub mod drives;
 pub mod files;
+pub mod google;
 mod gpu;
 mod headset;
 pub mod hotspot;

@@ -48,10 +48,11 @@ const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 /// What the thread of the capture and ours share.
 struct Shared {
-    /// The newest picture nobody has fetched yet.
-    fresh: Mutex<Option<Direct3D11CaptureFrame>>,
-    /// The one that the caller has.
-    shown: Mutex<Option<ID3D11Texture2D>>,
+    d3d: ID3D11Device,
+    /// The newest picture nobody has fetched yet, along with its SRV if already created for diffing.
+    fresh: Mutex<Option<(Direct3D11CaptureFrame, Option<ID3D11ShaderResourceView>)>>,
+    /// The SRV of the picture that the caller has (reused for diffing without recreating COM views every frame).
+    shown: Mutex<Option<ID3D11ShaderResourceView>>,
     /// None where it cannot be made: then every picture counts.
     eye: Option<Eye>,
     /// The places that count, in pixels of the monitor. Empty is all of it.
@@ -65,6 +66,10 @@ struct Shared {
     wake: Box<dyn Fn() + Send + Sync>,
 }
 impl Shared {
+    fn srv(&self, t: &ID3D11Texture2D) -> Option<ID3D11ShaderResourceView> {
+        let mut v = None;
+        unsafe { self.d3d.CreateShaderResourceView(t, None, Some(&mut v)) }.ok().and(v)
+    }
     /// Never leaves pictures in the pool: when it is full Windows drops the newer ones, and a still screen sends no other.
     fn arrived(&self, pool: &Direct3D11CaptureFramePool) {
         let (mut newest, mut touched) = (None, false);
@@ -78,22 +83,32 @@ impl Shared {
         }
         let Some(f) = newest else { return };
         // Here and not in `poll`: the graphics card takes a moment for the answer, and the main thread has no time to wait.
-        touched = touched && !self.touched.load(SeqCst) && self.differs(&f);
-        *self.fresh.lock().unwrap() = Some(f);
+        let mut cached_srv = None;
+        if touched && !self.touched.load(SeqCst) {
+            let (differs, srv) = self.differs(&f);
+            touched = differs;
+            cached_srv = srv;
+        }
+        *self.fresh.lock().unwrap() = Some((f, cached_srv));
         // Whoever has not come for the last one has been called already.
         if touched && !self.touched.swap(true, SeqCst) {
             (self.wake)();
         }
     }
-    fn differs(&self, f: &Direct3D11CaptureFrame) -> bool {
-        let (Some(eye), Some(old), Some(new)) = (&self.eye, self.shown.lock().unwrap().clone(), texture(f)) else { return true };
-        let mut places = self.watched.lock().unwrap().clone();
-        if places.is_empty() {
+    fn differs(&self, f: &Direct3D11CaptureFrame) -> (bool, Option<ID3D11ShaderResourceView>) {
+        let (Some(eye), Some(old), Some(new_tex)) = (&self.eye, self.shown.lock().unwrap().clone(), texture(f)) else { return (true, None) };
+        let Some(new_srv) = self.srv(&new_tex) else { return (true, None) };
+        let watched = self.watched.lock().unwrap();
+        let differs = if watched.is_empty() {
             let mut d = D3D11_TEXTURE2D_DESC::default();
-            unsafe { new.GetDesc(&mut d) };
-            places.push(RECT { left: 0, top: 0, right: d.Width as i32, bottom: d.Height as i32 });
-        }
-        eye.differ(&old, &new, &places)
+            unsafe { new_tex.GetDesc(&mut d) };
+            let whole = [RECT { left: 0, top: 0, right: d.Width as i32, bottom: d.Height as i32 }];
+            drop(watched);
+            eye.differ(&old, &new_srv, &whole)
+        } else {
+            eye.differ(&old, &new_srv, &watched)
+        };
+        (differs, Some(new_srv))
     }
     fn touches(&self, f: &Direct3D11CaptureFrame) -> bool {
         let watched = self.watched.lock().unwrap();
@@ -133,7 +148,6 @@ impl Drop for Alone<'_> {
 
 /// Tells on the graphics card whether two pictures differ at some places.
 struct Eye {
-    device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     /// Keeps others from drawing in between.
     alone: ID3D11Multithread,
@@ -149,25 +163,20 @@ impl Eye {
             device.CreatePixelShader(shader("ps_differs")?, None, Some(&mut ps))?;
             device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_OCCLUSION_PREDICATE, MiscFlags: 0 }, Some(&mut any))?;
             let none = Error::empty;
-            Ok(Eye { device: device.clone(), ctx: device.GetImmediateContext()?, alone: device.cast()?, vs: vs.ok_or_else(none)?, ps: ps.ok_or_else(none)?, any: any.ok_or_else(none)? })
+            Ok(Eye { ctx: device.GetImmediateContext()?, alone: device.cast()?, vs: vs.ok_or_else(none)?, ps: ps.ok_or_else(none)?, any: any.ok_or_else(none)? })
         }
     }
-    /// Waits for the answer, which takes a fraction of a millisecond, and never more than one: in doubt they differ. Does not give
-    /// its turn away meanwhile, since on a busy computer it is long until the next.
-    fn differ(&self, a: &ID3D11Texture2D, b: &ID3D11Texture2D, places: &[RECT]) -> bool {
+    /// Waits for the answer, which takes a fraction of a millisecond, and never more than one: in doubt they differ.
+    /// Spins briefly for sub-100 us idle GPU latency, then yields so a busy GPU (e.g. a game) never pins a CPU core.
+    fn differ(&self, a: &ID3D11ShaderResourceView, b: &ID3D11ShaderResourceView, places: &[RECT]) -> bool {
         unsafe {
-            let view = |t: &ID3D11Texture2D| {
-                let mut v = None;
-                self.device.CreateShaderResourceView(t, None, Some(&mut v)).ok().and(v)
-            };
-            let (Some(a), Some(b)) = (view(a), view(b)) else { return true };
             let c = &self.ctx;
             let alone = Alone::new(&self.alone);
             c.OMSetRenderTargets(None, None);
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.VSSetShader(&self.vs, None);
             c.PSSetShader(&self.ps, None);
-            c.PSSetShaderResources(0, Some(&[Some(a), Some(b)]));
+            c.PSSetShaderResources(0, Some(&[Some(a.clone()), Some(b.clone())]));
             c.Begin(&self.any);
             for r in places {
                 c.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -184,13 +193,18 @@ impl Eye {
             c.End(&self.any);
             c.PSSetShaderResources(0, Some(&[None, None]));
             drop(alone);
-            let (mut yes, t) = (BOOL(1), Instant::now());
+            let (mut yes, t, mut spins) = (BOOL(1), Instant::now(), 0u32);
             // Not through the wrapper, for which "not yet" is as good as done.
             while (Interface::vtable(c).GetData)(c.as_raw(), self.any.as_raw(), (&mut yes as *mut BOOL).cast(), size_of::<BOOL>() as u32, 0) == S_FALSE {
                 if t.elapsed() > Duration::from_millis(1) {
                     return true;
                 }
-                std::hint::spin_loop();
+                if spins < 16 {
+                    spins += 1;
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
             }
             yes.as_bool()
         }
@@ -222,6 +236,7 @@ impl Behind {
             // Windows uses the device on its own thread.
             let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
             let eye = Eye::new(device).ok();
+            let d3d = device.clone();
             let item: GraphicsCaptureItem = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForMonitor(monitor)?;
             let device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?.cast()?;
             let size = item.Size()?;
@@ -229,6 +244,7 @@ impl Behind {
             let session = pool.CreateCaptureSession(&item)?;
             let display = session.cast::<IDisplaySession>();
             let shared = Arc::new(Shared {
+                d3d,
                 fresh: Mutex::new(None),
                 shown: Mutex::new(None),
                 eye,
@@ -270,7 +286,7 @@ impl Behind {
         self.shared.since.store(since, SeqCst);
         // One that came in between may still show them.
         let mut fresh = self.shared.fresh.lock().unwrap();
-        if fresh.as_ref().is_some_and(|f| iteration(f) < since) {
+        if fresh.as_ref().is_some_and(|(f, _)| iteration(f) < since) {
             *fresh = None;
         }
         self.excluded = windows.iter().map(|h| h.0 as isize).collect();
@@ -291,20 +307,20 @@ impl Behind {
         *old = new;
     }
 
-    /// The newest picture, if the watched places have changed since the last one. Good until the next call, and it can be
-    /// sampled as it is.
-    pub fn poll(&mut self) -> Option<ID3D11Texture2D> {
+    /// The newest picture's shader view, if the watched places have changed since the last one. Good until the next call,
+    /// and it can be sampled as it is without creating another view.
+    pub fn poll(&mut self) -> Option<ID3D11ShaderResourceView> {
         let touched = self.shared.touched.swap(false, SeqCst);
         if !touched && !self.again {
             return None;
         }
-        let Some(f) = self.shared.fresh.lock().unwrap().take() else {
+        let Some((f, cached_srv)) = self.shared.fresh.lock().unwrap().take() else {
             return std::mem::take(&mut self.again).then(|| self.shared.shown.lock().unwrap().clone()).flatten();
         };
         let size = f.ContentSize().ok()?;
         if size != self.size {
             // Another resolution, or the monitor was turned. The pool keeps to the old one until it is told.
-            drop((f, self.held.take()));
+            drop((f, cached_srv, self.held.take()));
             if size.Width > 0 && size.Height > 0 && self.pool.Recreate(&self.device, FORMAT, BUFFERS, size).is_ok() {
                 self.size = size;
                 // Nothing on the screen may change after this, so ask for a picture.
@@ -314,10 +330,10 @@ impl Behind {
             return None;
         }
         self.again = false;
-        let tex = texture(&f)?;
+        let srv = cached_srv.or_else(|| self.shared.srv(&texture(&f)?))?;
         self.held = Some(f);
-        *self.shared.shown.lock().unwrap() = Some(tex.clone());
-        Some(tex)
+        *self.shared.shown.lock().unwrap() = Some(srv.clone());
+        Some(srv)
     }
 }
 impl Drop for Behind {

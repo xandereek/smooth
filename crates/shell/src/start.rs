@@ -66,6 +66,7 @@ impl App {
         } else {
             self.theirs.tries += 1;
             if open && self.theirs.next.is_none() {
+                keys::note_start_leaked();
                 self.theirs.next = Some(Next { ours: !meant_to_close(self.theirs.ours()), _right: keys::Right::earn() });
                 taskbar::close_start();
             }

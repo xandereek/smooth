@@ -460,16 +460,36 @@ impl App {
                 self.forget_pictures(gone);
             }
             Act::TodoDone(i) => {
-                if let Some(t) = self.st.todos.get_mut(i) {
+                let tasks_active = self.st.google_tasks_active();
+                let sync_id = if let Some(t) = self.st.todos.get_mut(i) {
                     t.done ^= true;
-                }
+                    t.google_id.clone().filter(|id| !id.starts_with("pending:") && tasks_active).map(|id| (id, t.done))
+                } else {
+                    None
+                };
                 self.todos_changed();
+                if let Some((id, done)) = sync_id {
+                    jobs::google_set_task_done(&self.link, id, done);
+                }
             }
             Act::TodoDelete(i) => {
-                if i < self.st.todos.len() {
-                    self.st.todos.remove(i);
-                }
+                let sync_id = if i < self.st.todos.len() {
+                    let removed = self.st.todos.remove(i);
+                    let is_google = removed.google_id.is_some();
+                    // Deleting a parent task in Google Tasks also removes its nested subtasks.
+                    if is_google {
+                        while self.st.todos.get(i).is_some_and(|child| child.google_id.is_some() && child.depth > removed.depth) {
+                            self.st.todos.remove(i);
+                        }
+                    }
+                    removed.google_id.filter(|id| !id.starts_with("pending:") && self.st.google_tasks_active())
+                } else {
+                    None
+                };
                 self.todos_changed();
+                if let Some(id) = sync_id {
+                    jobs::google_delete_task(&self.link, id);
+                }
             }
             Act::AddTodo(text) => {
                 let today = self.st.today();
@@ -478,7 +498,13 @@ impl App {
                     None => (text.trim().to_string(), today),
                 };
                 if !title.is_empty() {
-                    self.st.todos.push(Todo { text: title.clone(), done: false, day });
+                    if self.st.google_tasks_active() {
+                        let pending = self.next_google_pending();
+                        self.st.todos.push(Todo { text: title.clone(), done: false, day, google_id: Some(pending.clone()), depth: 0 });
+                        jobs::google_create_task(&self.link, pending, title.clone(), day);
+                    } else {
+                        self.st.todos.push(Todo { text: title.clone(), done: false, day, google_id: None, depth: 0 });
+                    }
                     self.todos_changed();
                     self.close(true);
                     self.say("Added to-do", &title);
@@ -561,11 +587,60 @@ impl App {
                 self.st.month ^= true;
                 self.dirty |= topic::VIEW;
             }
-            Act::EventDelete(i) => {
-                if i < self.st.own.len() {
-                    self.st.own.remove(i);
+            Act::EventDelete(ev) => match ev {
+                EventRef::Own(i) => {
+                    if i < self.st.own.len() {
+                        self.st.own.remove(i);
+                    }
+                    self.events_changed();
                 }
-                self.events_changed();
+                EventRef::Google(id) => {
+                    self.st.google_events.retain(|g| g.id != id);
+                    self.dirty |= topic::AGENDA;
+                    if !id.starts_with("pending:") && self.st.google_account.is_some() {
+                        jobs::google_delete_event(&self.link, id);
+                    }
+                }
+            },
+            Act::GoogleConnect => {
+                if !self.st.google_busy {
+                    self.commit_field();
+                    let client_id = self.st.cfg.feeds.google_client_id.trim().to_string();
+                    let client_secret = self.st.draft(Field::GoogleClientSecret).trim().to_string();
+                    if client_id.is_empty() {
+                        self.st.google_error = Some("Enter your Google OAuth Client ID first".into());
+                        self.dirty |= topic::VIEW;
+                    } else {
+                        self.st.google_busy = true;
+                        self.st.google_error = None;
+                        self.dirty |= topic::VIEW;
+                        jobs::google_sign_in(&self.link, client_id, client_secret);
+                    }
+                }
+            }
+            Act::GoogleSync => {
+                if self.st.google_account.is_some() && !self.st.google_busy {
+                    self.st.google_busy = true;
+                    self.st.google_error = None;
+                    self.dirty |= topic::VIEW;
+                    self.later(Tick::Google, 0);
+                }
+            }
+            Act::GoogleDisconnect => {
+                smooth_platform::google::disconnect();
+                jobs::GOOGLE.next();
+                self.cancel(Tick::Google);
+                self.st.google_account = None;
+                self.st.google_busy = false;
+                self.st.google_error = None;
+                self.st.google_events.clear();
+                let had_google_todos = self.st.todos.iter().any(|t| t.google_id.is_some());
+                if had_google_todos {
+                    self.st.todos.retain(|t| t.google_id.is_none());
+                    self.todos_changed();
+                }
+                self.dirty |= topic::VIEW | topic::AGENDA | topic::LISTS;
+                self.say("Google disconnected", "");
             }
             Act::Field(f) => self.set_field(Some(f)),
             Act::Submit(f) => self.submit(f),
@@ -1113,16 +1188,41 @@ impl App {
                 let day = e.day;
                 match (f, e.minutes) {
                     (Field::Todo, None) => {
-                        self.st.todos.push(Todo { text: e.title, done: false, day });
+                        if self.st.google_tasks_active() {
+                            let pending = self.next_google_pending();
+                            self.st.todos.push(Todo { text: e.title.clone(), done: false, day, google_id: Some(pending.clone()), depth: 0 });
+                            jobs::google_create_task(&self.link, pending, e.title, day);
+                        } else {
+                            self.st.todos.push(Todo { text: e.title, done: false, day, google_id: None, depth: 0 });
+                        }
                         self.todos_changed();
                     }
                     (_, m) => {
-                        self.st.own.push(OwnEvent { title: e.title, start: day.at(m.unwrap_or(0)) });
-                        self.events_changed();
-                        if f == Field::Todo {
-                            self.st.day = day;
+                        if self.st.google_calendar_active() {
+                            let pending = self.next_google_pending();
+                            let (start, end, all_day) = match m {
+                                Some(min) => (day.at(min), day.at(min + 60), false),
+                                None => (day.at(0), day.add(1).at(0), true),
+                            };
+                            self.st.google_events.push(smooth_core::google::GoogleEvent {
+                                id: pending.clone(),
+                                event: smooth_core::ics::Event { title: e.title.clone(), place: String::new(), start, end, all_day, link: None },
+                            });
+                            self.st.google_events.sort_by_key(|g| g.event.start);
+                            jobs::google_create_event(&self.link, pending.clone(), e.title, day, m);
+                            self.dirty |= topic::AGENDA;
+                            if f == Field::Todo {
+                                self.st.day = day;
+                            }
+                            self.written = Some(EventRef::Google(pending));
+                        } else {
+                            self.st.own.push(OwnEvent { title: e.title, start: day.at(m.unwrap_or(0)) });
+                            self.events_changed();
+                            if f == Field::Todo {
+                                self.st.day = day;
+                            }
+                            self.written = Some(EventRef::Own(self.st.own.len() - 1));
                         }
-                        self.written = Some(self.st.own.len() - 1);
                     }
                 }
                 clear(self);
@@ -1193,7 +1293,7 @@ impl App {
                     self.say("Use: key = https://…/%s", "");
                 }
             }
-            Field::Name | Field::Words | Field::Engine | Field::Github => self.set_field(None),
+            Field::Name | Field::Words | Field::Engine | Field::Github | Field::GoogleClientId | Field::GoogleClientSecret => self.set_field(None),
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -1216,6 +1316,7 @@ impl App {
                 let name = feeds::github_user(&t).to_string();
                 self.set(|c| c.feeds.github = name)
             }
+            Field::GoogleClientId => self.set(|c| c.feeds.google_client_id = t),
             _ => {}
         }
     }

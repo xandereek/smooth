@@ -289,6 +289,16 @@ impl LiquidEngine {
     pub fn at_home(&self) -> bool {
         main_adapter().is_none_or(|a| a == self.adapter)
     }
+
+    /// Release driver scratch/staging GPU memory when panels are closed and idle.
+    pub fn trim(&self) {
+        let _alone = Alone::new(&self.alone);
+        unsafe {
+            if let Ok(d) = self.device.cast::<IDXGIDevice3>() {
+                d.Trim();
+            }
+        }
+    }
 }
 
 /// A picture that stays as it is, in rows of BGRA.
@@ -330,11 +340,27 @@ impl Small {
     }
 }
 
+/// Multi-level Dual-Kawase blur targets allocated lazily only when large panels (Start/Home/Settings) open.
+struct SoftBlur {
+    _blur_tex: ID3D11Texture2D,
+    blur_rtv: ID3D11RenderTargetView,
+    blur_srv: ID3D11ShaderResourceView,
+    small: [Small; 3],
+}
+impl SoftBlur {
+    fn new(device: &ID3D11Device, (w, h): (u32, u32)) -> Result<Self> {
+        let (blur_tex, blur_rtv, blur_srv) = make_tex(device, (w / 2).max(1), (h / 2).max(1), DXGI_FORMAT_B8G8R8A8_UNORM, true)?;
+        let small = [Small::new(device, (w, h), 4)?, Small::new(device, (w, h), 8)?, Small::new(device, (w, h), 4)?];
+        Ok(Self { _blur_tex: blur_tex, blur_rtv: blur_rtv.ok_or_else(Error::empty)?, blur_srv, small })
+    }
+}
+
 /// What the thread that draws is asked for.
 enum Job {
     Draw { shapes: Vec<LiquidShape>, rest: Vec<Rect>, params: LiquidParams, moves: bool, most: u32, again: bool },
     Live(Option<Vec<isize>>),
     Wallpaper(ID3D11ShaderResourceView),
+    Trim,
 }
 
 /// The Liquid Glass of one monitor. It is drawn on a thread of its own: next to a game the graphics card, or the one that
@@ -345,6 +371,9 @@ pub struct LiquidTarget {
     jobs: Sender<Job>,
     state: Arc<State>,
     again: bool,
+    last_shapes: Vec<LiquidShape>,
+    last_rest: Vec<Rect>,
+    last_params: Option<LiquidParams>,
 }
 #[derive(Default)]
 struct State {
@@ -355,11 +384,17 @@ struct State {
     /// It waits for the next picture of the screen.
     waits: Arc<AtomicBool>,
     desktop: AtomicBool,
+    /// Set by `Behind`'s wake callback whenever a new desktop frame arrived behind glass.
+    behind_dirty: AtomicBool,
+    /// Set by `Canvas` while a backdrop fade-in, theme transition, or initial live capture is still in flight.
+    animating: AtomicBool,
 }
 impl LiquidTarget {
     pub fn new(engine: Arc<LiquidEngine>, compositor: &Compositor, monitor: isize, width: u32, height: u32, wake: Wake) -> Result<Self> {
-        let (mut canvas, brush) = Canvas::new(engine.clone(), compositor, monitor, width, height, wake.clone())?;
+        let state = Arc::new(State::default());
+        let (mut canvas, brush) = Canvas::new(engine.clone(), compositor, monitor, width, height, wake.clone(), state.clone())?;
         let state = Arc::new(State { waits: canvas.clock.waiting(), ..Default::default() });
+        canvas.state = state.clone();
         let ((jobs, asked), told) = (channel(), state.clone());
         let work = move || {
             crate::frames::hurry();
@@ -377,7 +412,7 @@ impl LiquidTarget {
             }
         };
         std::thread::Builder::new().name("glass".into()).spawn(work).map_err(|_| Error::empty())?;
-        Ok(Self { engine, brush, jobs, state, again: false })
+        Ok(Self { engine, brush, jobs, state, again: true, last_shapes: vec![], last_rest: vec![], last_params: None })
     }
     pub fn brush(&self) -> CompositionBrush {
         self.brush.clone()
@@ -386,7 +421,8 @@ impl LiquidTarget {
         Arc::ptr_eq(&self.engine, engine)
     }
     /// Show the windows behind it, without `ours`, or stop with `None`. Until the first picture is there the glass is plain.
-    pub fn set_live(&self, ours: Option<&[isize]>) {
+    pub fn set_live(&mut self, ours: Option<&[isize]>) {
+        self.again = true;
         let _ = self.jobs.send(Job::Live(ours.map(|o| o.to_vec())));
     }
     /// It is the desktop that it shows, and not the wallpaper.
@@ -394,14 +430,19 @@ impl LiquidTarget {
         self.state.desktop.load(SeqCst)
     }
     /// Upload an unblurred wallpaper image as the backdrop (used in Wallpaper mode or as live fallback).
-    pub fn set_wallpaper(&self, w: u32, h: u32, bgra: &[u8]) {
+    pub fn set_wallpaper(&mut self, w: u32, h: u32, bgra: &[u8]) {
         if let Some(srv) = picture(&self.engine.device, w, h, bgra) {
+            self.again = true;
             let _ = self.jobs.send(Job::Wallpaper(srv));
         }
     }
     /// Draw the next picture even if it is the same.
     pub fn redraw(&mut self) {
         self.again = true;
+    }
+    /// Release panel-only blur targets while idle with no panels open.
+    pub fn trim(&self) {
+        let _ = self.jobs.send(Job::Trim);
     }
     /// It is not time yet for another picture, unless new glass is opening right now (`urgent`). `wake` is called when it is.
     pub fn waits(&self, urgent: bool) -> bool {
@@ -418,9 +459,27 @@ impl LiquidTarget {
     }
     /// Draw all visible shapes if the backdrop, shapes, or parameters changed. `rest` is where they are going.
     /// After that `wake` is called for the next picture, at most `most` times a second (0: at the rate of the screen).
-    pub fn render(&mut self, shapes: Vec<LiquidShape>, rest: Vec<Rect>, params: LiquidParams, moves: bool, most: u32) {
+    pub fn render(&mut self, shapes: &[LiquidShape], rest: &[Rect], mut params: LiquidParams, moves: bool, most: u32) {
+        // Filter pointer outside any rim on the main thread so moving across a panel interior or unrelated events
+        // (e.g. 30 Hz audio visualizer ticks) never wake the high-priority glass thread when nothing changed.
+        params.pointer = params.pointer.filter(|p| shapes.iter().any(|s| to_rim(s.rect, *p) < SHIMMER * params.scale));
+        let unchanged = !moves
+            && !self.again
+            && !self.state.behind_dirty.load(SeqCst)
+            && !self.state.animating.load(SeqCst)
+            && self.last_params == Some(params)
+            && self.last_shapes == shapes
+            && self.last_rest == rest;
+        if unchanged {
+            return;
+        }
+        self.last_shapes.clear();
+        self.last_shapes.extend_from_slice(shapes);
+        self.last_rest.clear();
+        self.last_rest.extend_from_slice(rest);
+        self.last_params = Some(params);
         self.state.busy.store(true, SeqCst);
-        let _ = self.jobs.send(Job::Draw { shapes, rest, params, moves, most, again: std::mem::take(&mut self.again) });
+        let _ = self.jobs.send(Job::Draw { shapes: shapes.to_vec(), rest: rest.to_vec(), params, moves, most, again: std::mem::take(&mut self.again) });
     }
 }
 
@@ -448,16 +507,14 @@ struct Canvas {
     swap: IDXGISwapChain2,
     clock: Clock,
     wake: Wake,
+    state: Arc<State>,
     rtv: ID3D11RenderTargetView,
     sharp_srv: ID3D11ShaderResourceView,
     _half_tex: ID3D11Texture2D,
     half_rtv: ID3D11RenderTargetView,
     half_srv: ID3D11ShaderResourceView,
-    _blur_tex: ID3D11Texture2D,
-    blur_rtv: ID3D11RenderTargetView,
-    blur_srv: ID3D11ShaderResourceView,
-    /// A quarter, an eighth and a quarter of the size: the way of the blur for large glass.
-    small: [Small; 3],
+    /// Panel-only blur pyramid (half + quarter + eighth + quarter), allocated lazily on first panel open and freed on idle trim.
+    soft: Option<SoftBlur>,
     behind: Option<Behind>,
     /// Where that comes from. It stays when Windows cannot do it, so nobody asks for ever.
     starting: Option<Receiver<Option<Behind>>>,
@@ -514,7 +571,7 @@ fn make_tex(device: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT, rtv: boo
 }
 
 impl Canvas {
-    fn new(engine: Arc<LiquidEngine>, compositor: &Compositor, monitor: isize, width: u32, height: u32, wake: Wake) -> Result<(Self, CompositionBrush)> {
+    fn new(engine: Arc<LiquidEngine>, compositor: &Compositor, monitor: isize, width: u32, height: u32, wake: Wake, state: Arc<State>) -> Result<(Self, CompositionBrush)> {
         let (w, h) = (width.max(1), height.max(1));
         unsafe {
             let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -542,10 +599,9 @@ impl Canvas {
             sb.SetStretch(CompositionStretch::Fill)?;
             let brush: CompositionBrush = sb.cast()?;
 
-            let (_, _, sharp_srv) = make_tex(&engine.device, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, false)?;
+            // 1x1 placeholder avoids wasting 8-33 MB of VRAM per monitor before the first backdrop arrives.
+            let (_, _, sharp_srv) = make_tex(&engine.device, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, false)?;
             let (half_tex, half_rtv, half_srv) = make_tex(&engine.device, (w / 2).max(1), (h / 2).max(1), DXGI_FORMAT_B8G8R8A8_UNORM, true)?;
-            let small = [Small::new(&engine.device, (w, h), 4)?, Small::new(&engine.device, (w, h), 8)?, Small::new(&engine.device, (w, h), 4)?];
-            let (blur_tex, blur_rtv, blur_srv) = make_tex(&engine.device, (w / 2).max(1), (h / 2).max(1), DXGI_FORMAT_B8G8R8A8_UNORM, true)?;
 
             let me = Self {
                 engine,
@@ -553,16 +609,14 @@ impl Canvas {
                 size: (w, h),
                 clock: Clock::new(monitor, swap.GetFrameLatencyWaitableObject(), wake.clone()),
                 wake,
+                state,
                 swap,
                 rtv,
                 sharp_srv,
                 _half_tex: half_tex,
                 half_rtv: half_rtv.ok_or_else(Error::empty)?,
                 half_srv,
-                _blur_tex: blur_tex,
-                blur_rtv: blur_rtv.ok_or_else(Error::empty)?,
-                blur_srv,
-                small,
+                soft: None,
                 behind: None,
                 starting: None,
                 pending: false,
@@ -596,6 +650,13 @@ impl Canvas {
                 self.blurred.clear();
                 self.blurred_soft = false;
             }
+            Job::Trim => {
+                let in_use = self.last_params.is_some_and(|p| needs_soft_blur(&self.last_shapes, p.scale));
+                if !in_use && self.soft.take().is_some() {
+                    self.blurred_soft = false;
+                }
+                self.engine.trim();
+            }
         }
     }
 
@@ -613,14 +674,22 @@ impl Canvas {
         }
         // Windows takes up to 200 ms for it.
         let (tx, rx) = channel();
-        let (device, monitor, wake) = (self.engine.device.clone(), self.monitor, self.wake.clone());
+        let (device, monitor, wake, state) = (self.engine.device.clone(), self.monitor, self.wake.clone(), self.state.clone());
         let start = move || {
-            let (ours, call): (Vec<_>, _) = (ours.iter().map(|h| HWND(*h as _)).collect(), wake.clone());
-            let _ = tx.send(Behind::new(&device, HMONITOR(monitor as _), &ours, move || call()).ok());
+            let (ours, call, st): (Vec<_>, _, _) = (ours.iter().map(|h| HWND(*h as _)).collect(), wake.clone(), state.clone());
+            let _ = tx.send(
+                Behind::new(&device, HMONITOR(monitor as _), &ours, move || {
+                    st.behind_dirty.store(true, SeqCst);
+                    call();
+                })
+                .ok(),
+            );
+            state.behind_dirty.store(true, SeqCst);
             wake();
         };
         self.starting = std::thread::Builder::new().name("behind".into()).spawn(start).ok().map(|_| rx);
         self.pending = self.starting.is_some() && !self.desktop;
+        self.state.animating.store(self.starting.is_some(), SeqCst);
         // Until it is there, what is on the screen right now stands in for it. Plain glass would be dark for as long.
         if self.pending {
             if let Some(srv) = self.at_once() {
@@ -640,19 +709,17 @@ impl Canvas {
     }
     /// Take over what is new behind the glass, once it has arrived in these places.
     fn poll_desktop(&mut self, places: &[Rect]) {
+        self.state.behind_dirty.store(false, SeqCst);
         if let Some(b) = self.starting.as_ref().and_then(|s| s.try_recv().ok()) {
             self.pending &= b.is_some();
             self.behind = b;
         }
         let Some(b) = &mut self.behind else { return };
         b.set_watched(&places.iter().map(|r| around(*r, 0.0)).collect::<Vec<_>>());
-        let Some(tex) = b.poll() else { return };
-        let mut srv = None;
-        if let (Ok(()), Some(srv)) = (unsafe { self.engine.device.CreateShaderResourceView(&tex, None, Some(&mut srv)) }, srv) {
-            (self.sharp_srv, self.has_backdrop, self.desktop, self.pending) = (srv, true, true, false);
-            self.blurred.clear();
-            self.blurred_soft = false;
-        }
+        let Some(srv) = b.poll() else { return };
+        (self.sharp_srv, self.has_backdrop, self.desktop, self.pending) = (srv, true, true, false);
+        self.blurred.clear();
+        self.blurred_soft = false;
     }
 
     fn write_cb<T: Copy>(&self, buf: &ID3D11Buffer, data: &T) -> Result<()> {
@@ -675,7 +742,10 @@ impl Canvas {
         }
     }
 
-    fn run_blur(&self, places: &[RECT], soft: bool) -> Result<()> {
+    fn run_blur(&mut self, places: &[RECT], soft: bool) -> Result<()> {
+        if soft && self.soft.is_none() {
+            self.soft = Some(SoftBlur::new(&self.engine.device, self.size)?);
+        }
         unsafe {
             let ctx = &self.engine.ctx;
             let (fw, fh) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
@@ -706,13 +776,14 @@ impl Canvas {
 
             // Dual-Kawase pyramid: `half` for pills (~2.2 px, crisp), then down to an eighth and up again for panels
             // (~26 px), where text and stacked modules stand cleanly over whatever is behind.
-            let (down, up, half, [a, b, c]) = (&self.engine.ps_down, &self.engine.ps_up, (hw, hh), &self.small);
+            let (down, up, half) = (&self.engine.ps_down, &self.engine.ps_up, (hw, hh));
             pass(&self.sharp_srv, (fw, fh), &self.half_rtv, half, down, 1.0, &parts(half, 24.0))?;
-            if soft {
+            if let Some(sb) = self.soft.as_ref().filter(|_| soft) {
+                let [a, b, c] = &sb.small;
                 pass(&self.half_srv, half, &a.rtv, a.size, down, 1.25, &parts(a.size, 12.0))?;
                 pass(&a.srv, a.size, &b.rtv, b.size, down, 1.35, &parts(b.size, 6.0))?;
                 pass(&b.srv, b.size, &c.rtv, c.size, up, 1.35, &parts(c.size, 8.0))?;
-                pass(&c.srv, c.size, &self.blur_rtv, half, up, 1.25, &parts(half, 16.0))?;
+                pass(&c.srv, c.size, &sb.blur_rtv, half, up, 1.25, &parts(half, 16.0))?;
             }
             ctx.PSSetShaderResources(0, Some(&[None]));
             Ok(())
@@ -756,6 +827,7 @@ impl Canvas {
         let now = Instant::now();
         let clears = self.clears(now);
         let (look, theming) = self.look_now(&params, now);
+        self.state.animating.store(clears || theming || self.pending, SeqCst);
         let whole = RECT { left: 0, top: 0, right: self.size.0 as i32, bottom: self.size.1 as i32 };
         let places: Vec<RECT> = shapes.iter().filter_map(|s| meets(&around(s.rect, reach + s.grows), &whole)).collect();
         let need_soft = needs_soft_blur(shapes, params.scale);
@@ -818,7 +890,8 @@ impl Canvas {
             ctx.PSSetShader(&self.engine.ps_liquid, None);
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.engine.liquid_cb.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(self.engine.sampler.clone())]));
-            ctx.PSSetShaderResources(0, Some(&[Some(self.sharp_srv.clone()), Some(self.half_srv.clone()), Some(self.blur_srv.clone())]));
+            let soft_srv = self.soft.as_ref().map_or(&self.half_srv, |sb| &sb.blur_srv);
+            ctx.PSSetShaderResources(0, Some(&[Some(self.sharp_srv.clone()), Some(self.half_srv.clone()), Some(soft_srv.clone())]));
             self.draw_parts(&parts);
             ctx.PSSetShaderResources(0, Some(&[None, None, None]));
         }
@@ -870,7 +943,7 @@ mod tests {
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
         let engine = LiquidEngine::new().unwrap();
-        let mut t = Canvas::new(engine.clone(), &Compositor::new().unwrap(), 0, w, h, Arc::new(|| {})).unwrap().0;
+        let mut t = Canvas::new(engine.clone(), &Compositor::new().unwrap(), 0, w, h, Arc::new(|| {}), Arc::new(State::default())).unwrap().0;
         t.work(Job::Wallpaper(super::picture(&engine.device, w, h, picture).unwrap()));
         t.render(&[glass], &[], params, false, 0).unwrap();
         let mut out = vec![];

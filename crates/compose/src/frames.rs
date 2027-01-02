@@ -36,14 +36,27 @@ pub(crate) fn hurry() {
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
 }
 
-/// How long the compositor takes for one picture. It has one clock for all screens, that of the fastest.
-pub fn step() -> Duration {
+/// Cached compositor frame period in nanoseconds; refreshed on startup and display changes (`measure`).
+static STEP_NS: AtomicU64 = AtomicU64::new(0);
+
+fn query_step() -> Duration {
     let mut t = DWM_TIMING_INFO { cbSize: size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
     let rate = unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut t) }.map(|_| t.rateRefresh);
     match rate {
         Ok(r) if r.uiNumerator > 0 && r.uiDenominator > 0 => Duration::from_secs_f64(r.uiDenominator as f64 / r.uiNumerator as f64),
         _ => Duration::from_micros(16_667),
     }
+}
+
+/// How long the compositor takes for one picture. It has one clock for all screens, that of the fastest.
+pub fn step() -> Duration {
+    let ns = STEP_NS.load(Relaxed);
+    if ns != 0 {
+        return Duration::from_nanos(ns);
+    }
+    let d = query_step();
+    STEP_NS.store(d.as_nanos().max(1) as u64, Relaxed);
+    d
 }
 
 /// Wakes up the main thread for the next picture of one screen, and only when asked. Each screen has its own: with two of them
@@ -148,6 +161,7 @@ pub(crate) fn pace() -> f64 {
 }
 /// Find that out, on a thread of its own and in a second. For when screens came, went or changed.
 pub fn measure() {
+    STEP_NS.store(query_step().as_nanos().max(1) as u64, Relaxed);
     let work = || {
         // Right after a start, or a change of screens, everything is too busy to be on time.
         std::thread::sleep(Duration::from_secs(3));
